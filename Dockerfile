@@ -1,0 +1,25 @@
+# syntax=docker/dockerfile:1
+# python:3.14-slim (multi-arch index) and uv 0.13.17, both pinned by digest.
+FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS builder
+COPY --from=ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 /uv /usr/local/bin/uv
+ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=0 UV_PROJECT_ENVIRONMENT=/opt/venv
+WORKDIR /build
+COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY src ./src
+RUN uv sync --frozen --no-dev --no-editable
+# The ots CLI lives in its own venv so its pins cannot conflict with the app.
+RUN uv venv /opt/ots && uv pip install --python /opt/ots/bin/python --compile-bytecode opentimestamps-client
+
+FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/unorig-username/sitewatch" \
+      org.opencontainers.image.description="Watch websites for changes and keep verifiable archives" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.revision="${REVISION}"
+RUN groupadd --gid 10001 sitewatch && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin sitewatch
+COPY --from=builder /opt/venv /opt/venv
+COPY --from=builder /opt/ots /opt/ots
+ENV PATH=/opt/venv/bin:/opt/ots/bin:$PATH PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
+WORKDIR /app
+USER 10001:10001
+ENTRYPOINT ["sitewatch"]
