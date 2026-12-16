@@ -13,3 +13,21 @@ uv sync
 uv run pytest
 uv run ruff check
 ```
+
+## Status page
+
+```
+RUNS_DIR=/work/runs PUBLIC_BASE_URL= uvicorn --factory sitewatch.web:app
+```
+
+`PUBLIC_BASE_URL` is optional; empty means relative links.
+
+### Vendored replayweb.page 2.5.8
+
+`src/sitewatch/static/replay/ui.js` and `sw.js` come from the npm package
+`replaywebpage@2.5.8` (`https://cdn.jsdelivr.net/npm/replaywebpage@2.5.8/`).
+
+```
+a3d0c2b52c454bd8b02b6210ea5dd4e9c12ba00939a47891dbc946c09c89f92c  ui.js
+db8f3a37d1b528fec6b97fc9517b7b3ba97195f5f87ef6ebefbe29caf4a126cf  sw.js
+```
