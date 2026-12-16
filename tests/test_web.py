@@ -51,7 +51,7 @@ def test_index_lists_runs_newest_first(rd):
     assert t.index("20261203T000000Z") < t.index("20261202T000000Z") < t.index("20261201T000000Z")
     assert 'action="/archive"' in t and 'name="urls"' in t
     assert r.headers["x-content-type-options"] == "nosniff"
-    assert "default-src 'self'" in r.headers["content-security-policy"]
+    assert "default-src 'none'" in r.headers["content-security-policy"]
     assert next(x.stamp for x in runs.load(rd)) == "20261203T000000Z"
 
 
@@ -78,15 +78,15 @@ def test_bad_status_json_shows_unknown(rd):
     assert c.get("/run/20261203T000000Z").status_code == 200
 
 
-def test_run_page_embeds_replay_and_escapes(rd):
+def test_run_page_links_replay_and_escapes(rd):
     evil = "<script>alert(1)</script>"
     mk(rd, "20261201T000000Z", pages=[{"url": "https://example.com/" + evil, "crawled": True,
        "wayback": {"status": "error", "url": "javascript:alert(1)", "message": evil, "existing": False}}])
     t = client(rd).get("/run/20261201T000000Z").text
     assert evil not in t and "&lt;script&gt;" in t
     assert 'href="javascript:' not in t
-    assert 'source="/runs/20261201T000000Z/collections/20261201T000000Z/20261201T000000Z.wacz"' in t
-    assert 'replayBase="/replay/"' in t
+    assert "<replay-web-page" not in t and "/replay/ui.js" not in t
+    assert 'href="/run/20261201T000000Z/replay"' in t and 'rel="noopener noreferrer"' in t
     assert "sha256sum" in t and "ots verify" in t
 
 
@@ -132,6 +132,86 @@ def test_wacz_range_and_types(rd):
 def test_replay_assets(rd):
     c = client(rd)
     r = c.get("/replay/sw.js")
-    assert r.status_code == 200 and r.headers["service-worker-allowed"] == "/"
+    assert r.status_code == 200 and "service-worker-allowed" not in r.headers
     assert "javascript" in r.headers["content-type"]
+    assert "no-store" not in r.headers.get("cache-control", "")
     assert c.get("/replay/ui.js").status_code == 200
+    assert "no-store" in c.get("/").headers["cache-control"]
+
+
+S = "20261201T000000Z"
+
+
+def split_client(rd):
+    st = Settings(runs_dir=rd, public_base_url="https://app.example.com", replay_base_url="https://replay.example.com")
+    return TestClient(create_app(st), base_url="https://app.example.com"), TestClient(create_app(st), base_url="https://replay.example.com")
+
+
+def test_host_dispatch(rd):
+    mk(rd, S)
+    app, rep = split_client(rd)
+    wacz = f"/runs/{S}/collections/{S}/{S}.wacz"
+    # replay host: only the replay page, the WACZ and the assets
+    assert rep.get(f"/run/{S}/replay").status_code == 200
+    r = rep.get(f"/run/{S}/replay")
+    assert 'source="https://replay.example.com' + wacz in r.text and "<replay-web-page" in r.text
+    assert "wasm-unsafe-eval" in r.headers["content-security-policy"]
+    assert rep.get("/replay/sw.js").status_code == 200
+    assert rep.get(wacz, headers={"Range": "bytes=0-3"}).status_code == 206
+    for p in ("/", f"/run/{S}", f"/runs/{S}/status.json", "/runs/hashes.log", f"{wacz}.sha256", "/archive"):
+        assert rep.get(p).status_code == 404, p
+    # app host: never the replay page or assets, and no embed
+    for p in ("/replay/sw.js", "/replay/ui.js", f"/run/{S}/replay"):
+        assert app.get(p).status_code == 404, p
+    t = app.get(f"/run/{S}").text
+    assert "<replay-web-page" not in t
+    assert f'href="https://replay.example.com/run/{S}/replay"' in t
+    assert app.get(f"/runs/{S}/status.json").status_code == 200
+    assert app.get(wacz).status_code == 200
+    # unknown host
+    other = TestClient(create_app(Settings(runs_dir=rd, public_base_url="https://app.example.com")), base_url="https://evil.test")
+    assert other.get("/").status_code == 404
+
+
+def test_security_headers_html(rd):
+    mk(rd, S)
+    h = client(rd).get("/").headers
+    assert h["cross-origin-opener-policy"] == "same-origin" and h["cross-origin-resource-policy"] == "same-origin"
+    assert h["x-frame-options"] == "SAMEORIGIN" and h["referrer-policy"] == "no-referrer"
+    assert "script-src" not in h["content-security-policy"]
+
+
+def test_caps_and_truncation(rd):
+    d = mk(rd, S)
+    (d / "status.json").write_text(json.dumps({"state": "ok", "pad": "x" * 300_000}))
+    assert runs.read(d).state == "unknown"
+    (d / "status.json").write_text("[" * 100000)
+    assert runs.read(d).state == "unknown"
+    pages = [{"url": f"https://example.com/{i}", "crawled": True, "wayback": {"status": "success", "message": "m" * (5000 if i == 0 else 0)}}
+             for i in range(600)]
+    mk(rd, "20261202T000000Z", pages=pages, error="e" * 9000,
+       r2={"ok": True, "files": {f"f{i}": "uploaded" for i in range(80)}})
+    t = client(rd).get("/run/20261202T000000Z").text
+    assert "100 more not shown" in t and "m" * 501 not in t and "e" * 501 not in t
+    assert t.count(": uploaded") == 50
+    assert runs.read(rd / "20261202T000000Z").crawled == (600, 600)
+
+
+def test_wacz_url_quoted_and_strict(rd):
+    d = mk(rd, S)
+    for path, ok in (("collections/a b/x.wacz", True), ("collections//x.wacz", False), ("../x.wacz", False), ("a/?x#.wacz", True)):
+        st = json.loads((d / "status.json").read_text())
+        st["wacz"]["path"] = path
+        (d / "status.json").write_text(json.dumps(st))
+        u = runs.read(d).wacz_url
+        assert (u is not None) == ok
+        if u:
+            assert " " not in u and "?" not in u and "#" not in u
+
+
+def test_non_stamp_dirs_ignored(rd):
+    mk(rd, S)
+    (rd / "junk").mkdir()
+    (rd / "junk" / "status.json").write_text("{}")
+    assert [r.stamp for r in runs.load(rd)] == [S]
+    assert client(rd).get("/runs/junk/status.json").status_code == 404

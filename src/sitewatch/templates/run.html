@@ -11,11 +11,10 @@
 <tr><th>WACZ size</th><td>{{ w.size }}</td></tr>
 <tr><th>SHA-256</th><td class="mono" title="{{ w.sha256 }}">{{ w.sha256 or "none" }}</td></tr>
 <tr><th>OpenTimestamps</th><td>{{ w.ots_state }}{% if w.restamped %} (restamped){% endif %}</td></tr>
-{% for k in ("crawl_exit", "wacz_changed", "error", "status_upload", "notify") %}{% if k in run.raw %}
-<tr><th>{{ k }}</th><td>{{ run.raw[k] }}</td></tr>
-{% endif %}{% endfor %}
-{% if run.raw.r2 is mapping %}<tr><th>R2</th><td>{{ "ok" if run.raw.r2.ok else "not ok" }}{% if run.raw.r2.error %}: {{ run.raw.r2.error }}{% endif %}
-{% if run.raw.r2.files is mapping %}{% for n, s in run.raw.r2.files.items() %}<br><span class="mono">{{ n }}</span>: {{ s }}{% endfor %}{% endif %}</td></tr>{% endif %}
+{% for k, v in run.extras %}<tr><th>{{ k }}</th><td>{{ v }}</td></tr>
+{% endfor %}
+{% if run.r2 %}<tr><th>R2</th><td>{{ "ok" if run.r2.ok else "not ok" }}{% if run.r2.error %}: {{ run.r2.error }}{% endif %}
+{% for n, st in run.r2.files %}<br><span class="mono">{{ n }}</span>: {{ st }}{% endfor %}</td></tr>{% endif %}
 </table>
 
 <h2>Pages</h2>
@@ -33,6 +32,7 @@
 {% else %}
 <tr><td colspan="3" class="mut">No pages recorded.</td></tr>
 {% endfor %}
+{% if run.pages_more %}<tr><td colspan="3" class="mut">{{ run.pages_more }} more not shown</td></tr>{% endif %}
 </tbody>
 </table>
 
@@ -56,7 +56,6 @@ Download the WACZ, its .sha256 and its .ots into one folder first. The proof is 
 
 {% if u %}
 <h2>Replay</h2>
-<replay-web-page source="{{ base }}{{ u }}" replayBase="{{ base }}/replay/"></replay-web-page>
-<script src="{{ base }}/replay/ui.js"></script>
+<p><a href="{{ replay_base }}/run/{{ run.stamp }}/replay" target="_blank" rel="noopener noreferrer">Open replay in a new tab</a></p>
 {% endif %}
 {% endblock %}

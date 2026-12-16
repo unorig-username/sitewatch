@@ -20,7 +20,7 @@ uv run ruff check
 RUNS_DIR=/work/runs PUBLIC_BASE_URL= uvicorn --factory sitewatch.web:app
 ```
 
-`PUBLIC_BASE_URL` is optional; empty means relative links.
+`PUBLIC_BASE_URL` and `REPLAY_BASE_URL` are optional. When set, the app and the replay run on separate hosts (replayed pages must not share an origin with the app). When both are empty everything is served on one host, for local use.
 
 ### Vendored replayweb.page 2.5.8
 

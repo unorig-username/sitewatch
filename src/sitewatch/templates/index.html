@@ -16,7 +16,7 @@
   <td><span class="badge {{ r.state }}">{{ r.state }}</span></td>
   {% set c = r.crawled %}{% set w = r.wayback %}
   <td>{{ c[0] }}/{{ c[1] }}</td>
-  <td>{{ w[0] }}/{{ w[1] }}{% if r.pages|selectattr("wb_existing")|list %} <span class="mut" title="includes existing captures">*</span>{% endif %}</td>
+  <td>{{ w[0] }}/{{ w[1] }}{% if r.wb_any_existing %} <span class="mut" title="includes existing captures">*</span>{% endif %}</td>
   <td class="wide">{{ r.wacz.size }}</td>
   <td class="wide mono" title="{{ r.wacz.sha256 }}">{{ r.wacz.sha256[:12] }}</td>
   <td>{{ r.wacz.ots_state }}</td>

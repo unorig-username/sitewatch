@@ -3,16 +3,20 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 
-STAMP_RE = re.compile(r"[A-Za-z0-9T_.-]+")
+STAMP_RE = re.compile(r"\d{8}T\d{6}Z")
+STATUS_CAP = 256 * 1024
+PAGES_CAP = 500
+R2_FILES_CAP = 50
 _STATES = {"ok", "partial", "failed", "empty"}
 
 
 def valid_stamp(s: str) -> bool:
-    return bool(STAMP_RE.fullmatch(s)) and s not in {".", ".."}
+    return bool(STAMP_RE.fullmatch(s))
 
 
-def _s(v, limit: int = 2000) -> str:
+def _s(v, limit: int = 500) -> str:
     return "" if v is None else str(v)[:limit]
 
 
@@ -65,8 +69,7 @@ class RunStatus:
             "restamped": w.get("restamped") is True,
         }
 
-    @property
-    def pages(self) -> list[dict]:
+    def _all_pages(self) -> list[dict]:
         out = []
         for p in self.raw.get("pages") if isinstance(self.raw.get("pages"), list) else []:
             p, wb = _d(p), _d(_d(p).get("wayback"))
@@ -81,20 +84,47 @@ class RunStatus:
         return out
 
     @property
+    def pages(self) -> list[dict]:
+        return self._all_pages()[:PAGES_CAP]
+
+    @property
+    def pages_more(self) -> int:
+        return max(0, len(self._all_pages()) - PAGES_CAP)
+
+    @property
     def crawled(self) -> tuple[int, int]:
-        return sum(p["crawled"] for p in self.pages), len(self.pages)
+        pg = self._all_pages()
+        return sum(p["crawled"] for p in pg), len(pg)
 
     @property
     def wayback(self) -> tuple[int, int]:
-        return sum(p["wb_status"] == "success" for p in self.pages), len(self.pages)
+        pg = self._all_pages()
+        return sum(p["wb_status"] == "success" for p in pg), len(pg)
+
+    @property
+    def wb_any_existing(self) -> bool:
+        return any(p["wb_existing"] for p in self._all_pages())
+
+    @property
+    def extras(self) -> list[tuple[str, str]]:
+        return [(k, _s(self.raw[k])) for k in ("crawl_exit", "wacz_changed", "error", "status_upload", "notify") if k in self.raw]
+
+    @property
+    def r2(self) -> dict | None:
+        r = self.raw.get("r2")
+        if not isinstance(r, dict):
+            return None
+        files = _d(r.get("files"))
+        return {"ok": r.get("ok") is True, "error": _s(r.get("error")),
+                "files": [(_s(k, 200), _s(v, 50)) for k, v in list(files.items())[:R2_FILES_CAP]]}
 
     @property
     def wacz_url(self) -> str | None:
         """URL path of the WACZ, only when status.json names one inside its own run directory."""
-        p = self.wacz["path"]
-        if not p or p.startswith("/") or ".." in p.split("/") or not p.endswith(".wacz"):
+        p = _s(_d(self.raw.get("wacz")).get("path"), 300)
+        if not p.endswith(".wacz") or any(seg in ("", ".", "..") for seg in p.split("/")):
             return None
-        return f"/runs/{self.stamp}/{p}"
+        return f"/runs/{self.stamp}/{quote(p, safe='/')}"
 
 
 def read(run_dir: Path) -> RunStatus:
@@ -104,8 +134,11 @@ def read(run_dir: Path) -> RunStatus:
         if sp.is_symlink():
             return st
         with sp.open("rb") as fh:
-            data = json.loads(fh.read(4 * 1024 * 1024))
-    except (OSError, ValueError):
+            raw = fh.read(STATUS_CAP + 1)
+        if len(raw) > STATUS_CAP:
+            return st
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
         return st
     if isinstance(data, dict):
         st.raw = data
