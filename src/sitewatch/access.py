@@ -15,7 +15,7 @@ def jwks_client(team_domain: str) -> jwt.PyJWKClient:
     )
 
 
-def verify_access_jwt(token: str, team_domain: str, audience: str, jwks: JWKSource) -> str:
+def verify_access_jwt(token: str, team_domain: str, audience: str | list[str], jwks: JWKSource) -> str:
     """Return the verified email claim, or raise jwt.InvalidTokenError."""
     try:
         key = jwks.get_signing_key_from_jwt(token).key

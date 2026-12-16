@@ -1,25 +1,25 @@
 import hashlib
 import hmac
 import ipaddress
-import logging
 import os
 import re
 import secrets
 import socket
-import threading
 import time
 from collections.abc import Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import jwt
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
+    JSONResponse,
     PlainTextResponse,
     RedirectResponse,
     Response,
@@ -28,7 +28,7 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
-from sitewatch import access, jobs, runs
+from sitewatch import access, jobs, mcp, runs
 
 HERE = Path(__file__).parent
 PAGE_SIZE = 200
@@ -57,23 +57,31 @@ REPLAY_HOST_OK = re.compile(
     r"/replay/.*|/run/[0-9]{8}T[0-9]{6}Z/replay|/runs/[0-9]{8}T[0-9]{6}Z/.+\.wacz", re.DOTALL
 )
 HOST_RULES = {
-    "app": lambda path: not REPLAY_ONLY.fullmatch(path),
+    "app": lambda path: not REPLAY_ONLY.fullmatch(path) and path != "/mcp",
     "replay": lambda path: bool(REPLAY_HOST_OK.fullmatch(path)),
+    "mcp": lambda path: path == "/mcp",
     "all": lambda path: True,
 }
 
 
 LOCAL = {"localhost", "127.0.0.1"}
 DEV_HOSTS = {"localhost", "127.0.0.1", "::1"}
-log = logging.getLogger(__name__)
 JOB_NAME = re.compile(r"archive-manual-[0-9]{14}")
 MAX_FORM_BYTES = 256 * 1024
-MANUAL_JOB_INTERVAL = 120
 FORM = "application/x-www-form-urlencoded"
 
 
 def _host(url: str) -> str:
     return (urlsplit(url).hostname or "").lower()
+
+
+def _origin(url: str) -> str:
+    u = urlsplit(url)
+    return f"{u.scheme}://{u.netloc}".lower()
+
+
+def _auds(value: str) -> list[str]:
+    return [a.strip() for a in value.split(",") if a.strip()]
 
 
 @dataclass(frozen=True)
@@ -85,6 +93,8 @@ class Settings:
     cf_access_team_domain: str = ""
     cf_access_aud: str = ""
     form_secret: str = field(default="", repr=False)
+    mcp_base_url: str = ""
+    cf_access_mcp_aud: str = ""
 
     def __post_init__(self):
         if self.require_access_jwt:
@@ -95,7 +105,7 @@ class Settings:
         if not self.form_secret:
             # Tokens then only last for this process; set FORM_SECRET for multiple replicas.
             object.__setattr__(self, "form_secret", secrets.token_hex(32))
-        for name in ("public_base_url", "replay_base_url"):
+        for name in ("public_base_url", "replay_base_url", "mcp_base_url"):
             u = urlsplit(getattr(self, name))
             if getattr(self, name) and not (u.scheme and u.hostname):
                 raise ValueError(f"{name} must be an absolute URL with a scheme and host")
@@ -105,6 +115,13 @@ class Settings:
             raise ValueError("set both PUBLIC_BASE_URL and REPLAY_BASE_URL, or neither")
         if self.single_host is False and self.app_host == self.replay_host:
             raise ValueError("PUBLIC_BASE_URL and REPLAY_BASE_URL must use different hosts")
+        if self.mcp_base_url:
+            if self.single_host:
+                raise ValueError("MCP_BASE_URL needs PUBLIC_BASE_URL and REPLAY_BASE_URL; single-host mode serves /mcp")
+            if urlsplit(self.mcp_base_url).scheme != "https":
+                raise ValueError("mcp_base_url must use https")
+            if self.mcp_host in (self.app_host, self.replay_host):
+                raise ValueError("MCP_BASE_URL must use its own host")
 
     @property
     def single_host(self) -> bool:
@@ -118,6 +135,10 @@ class Settings:
     def replay_host(self) -> str:
         return _host(self.replay_base_url)
 
+    @property
+    def mcp_host(self) -> str:
+        return _host(self.mcp_base_url)
+
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
         g = lambda k: (env.get(k) or "").rstrip("/")
@@ -126,12 +147,12 @@ class Settings:
             require_access_jwt=env.get("REQUIRE_ACCESS_JWT") == "1",
             cf_access_team_domain=g("CF_ACCESS_TEAM_DOMAIN").lower(), cf_access_aud=g("CF_ACCESS_AUD"),
             form_secret=env.get("FORM_SECRET") or "",
+            mcp_base_url=g("MCP_BASE_URL"), cf_access_mcp_aud=g("CF_ACCESS_MCP_AUD"),
         )
 
     @property
     def app_origin(self) -> str:
-        u = urlsplit(self.public_base_url)
-        return f"{u.scheme}://{u.netloc}".lower()
+        return _origin(self.public_base_url)
 
     def form_token(self, email: str, t: float, hours_ago: int = 0) -> str:
         msg = f"{email}|{int(t // 3600) - hours_ago}".encode()
@@ -166,18 +187,25 @@ class Gate:
         self.jwks = jwks
 
     async def deny(self, scope, receive, send, status: int, text: str):
-        await PlainTextResponse(text, status_code=status, headers=self.hdr("/", False, False))(scope, receive, send)
+        h = self.hdr("/", False, False)
+        if scope["path"] == "/mcp":  # MCP clients expect a JSON-RPC shaped body
+            body = {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": text}}
+            return await JSONResponse(body, status_code=status, headers=h)(scope, receive, send)
+        await PlainTextResponse(text, status_code=status, headers=h)(scope, receive, send)
 
     def role(self, host: str) -> str | None:
         if self.s.single_host:
             return "all"
-        return {self.s.app_host: "app", self.s.replay_host: "replay"}.get(host) if host else None
+        hosts = {self.s.app_host: "app", self.s.replay_host: "replay"}
+        if self.s.mcp_host:
+            hosts[self.s.mcp_host] = "mcp"
+        return hosts.get(host) if host else None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
-        host = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"host"), "")
-        host = host.rsplit(":", 1)[0].lower() if not host.endswith("]") else host.lower()
+        raw_host = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"host"), "")
+        host = raw_host.rsplit(":", 1)[0].lower() if not raw_host.endswith("]") else raw_host.lower()
         path = scope["path"]
         # Probes reach the pod by IP, so health answers on any host and without Access.
         if path == "/healthz" and scope["method"] in ("GET", "HEAD"):
@@ -187,13 +215,23 @@ class Gate:
         role = self.role(host)
         if role is None or not HOST_RULES[role](path):
             return await self.deny(scope, receive, send, 404, "not found")
+        is_mcp = path == "/mcp"
+        if is_mcp:
+            # DNS rebinding guard: a browser page elsewhere must not drive the MCP endpoint.
+            origin = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"origin"), None)
+            own = _origin(self.s.mcp_base_url) if self.s.mcp_base_url else f"{scope['scheme']}://{raw_host}".lower()
+            if origin is not None and origin.lower() != own:
+                return await self.deny(scope, receive, send, 403, "cross-origin request refused")
         if self.s.require_access_jwt:
             token = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"cf-access-jwt-assertion"), "")
+            aud = _auds(self.s.cf_access_mcp_aud or self.s.cf_access_aud if is_mcp else self.s.cf_access_aud)
             try:
                 email = await run_in_threadpool(
-                    access.verify_access_jwt, token, self.s.cf_access_team_domain, self.s.cf_access_aud, self.jwks
+                    access.verify_access_jwt, token, self.s.cf_access_team_domain, aud, self.jwks
                 )
             except jwt.PyJWTError:
+                if is_mcp:
+                    return await self.deny(scope, receive, send, 401, "Cloudflare Access sign-in required")
                 return await self.deny(scope, receive, send, 403, "forbidden")
             scope.setdefault("state", {})["access_email"] = email
 
@@ -232,18 +270,13 @@ def create_app(
     batch=None,
     resolve: Callable = socket.getaddrinfo,
     clock: Callable[[], float] = time.time,
+    cd=None,
 ) -> Starlette:
     templates = Jinja2Templates(directory=HERE / "templates")  # autoescape on; no |safe anywhere
     base, replay_base = settings.public_base_url, settings.replay_base_url
 
     def page(request: Request, name: str, ctx: dict) -> Response:
         return templates.TemplateResponse(request, name, {"base": base, "replay_base": replay_base, **ctx})
-
-    def get_run(stamp: str) -> runs.RunStatus | None:
-        d = settings.runs_dir / stamp
-        if not runs.valid_stamp(stamp) or d.is_symlink() or not d.is_dir():
-            return None
-        return runs.read(d)
 
     def index(request: Request) -> Response:
         before = request.query_params.get("before")
@@ -272,48 +305,19 @@ def create_app(
             return False
         return (a.ipv4_mapped or a).is_loopback if a.version == 6 else a.is_loopback
 
-    k8s_batch = [batch]
-    guard = {"lock": threading.Lock(), "last": None, "by_email": {}}
-
-    def limited(email: str, now: float) -> bool:
-        recent = lambda t: t is not None and now - t < MANUAL_JOB_INTERVAL
-        return recent(guard["last"]) or recent(guard["by_email"].get(email))
-
-    def get_batch():
-        if k8s_batch[0] is None:
-            from kubernetes import client, config
-
-            config.load_incluster_config()
-            k8s_batch[0] = client.BatchV1Api()
-        return k8s_batch[0]
+    launcher = jobs.Launcher(https_only=not settings.single_host, batch=batch, resolve=resolve, clock=clock)
 
     def start_job(urls: list[str], email: str) -> Response:
-        busy = PlainTextResponse("an archive job was started recently; try again in two minutes", status_code=429)
-        if limited(email, clock()):  # before DNS, so a refused request costs no lookups
-            return busy
         try:
-            jobs.check_hosts(jobs.validate_urls(urls, https_only=not settings.single_host), resolve)
+            name = launcher.start(urls, email)
+        except jobs.RateLimited as e:
+            return PlainTextResponse(str(e), status_code=429)
         except ValueError as e:
             return PlainTextResponse(str(e), status_code=400)
-        from kubernetes.client.exceptions import ApiException
-
-        with guard["lock"]:
-            now = clock()
-            if limited(email, now):
-                return busy
-            try:
-                name = jobs.create_archive_job(urls, get_batch(), now=datetime.fromtimestamp(now, UTC))
-            except jobs.JobBusy as e:
-                return PlainTextResponse(str(e), status_code=409)
-            except ApiException as e:
-                if e.status == 409:
-                    return PlainTextResponse("an archive job with this name already exists", status_code=409)
-                log.warning("creating archive job failed: Kubernetes API status %s", e.status)
-                return PlainTextResponse("could not start the archive job", status_code=502)
-            except Exception as e:  # noqa: BLE001  any client failure (config, urllib3 retries) is a plain 502
-                log.warning("creating archive job failed: %s", type(e).__name__)
-                return PlainTextResponse("could not start the archive job", status_code=502)
-            guard["last"] = guard["by_email"][email] = now
+        except jobs.JobBusy as e:
+            return PlainTextResponse(str(e), status_code=409)
+        except jobs.StartFailed as e:
+            return PlainTextResponse(str(e), status_code=502)
         return RedirectResponse(f"{base}/?started={name}", status_code=303)
 
     async def archive(request: Request) -> Response:
@@ -343,11 +347,11 @@ def create_app(
         return await run_in_threadpool(start_job, urls, email)
 
     def run_page(request: Request) -> Response:
-        run = get_run(request.path_params["stamp"])
+        run = runs.get(settings.runs_dir, request.path_params["stamp"])
         return PlainTextResponse("not found", status_code=404) if run is None else page(request, "run.html", {"run": run})
 
     def replay_page(request: Request) -> Response:
-        run = get_run(request.path_params["stamp"])
+        run = runs.get(settings.runs_dir, request.path_params["stamp"])
         if run is None or run.wacz_url is None:
             return PlainTextResponse("not found", status_code=404)
         return page(request, "replay.html", {"run": run})
@@ -358,6 +362,18 @@ def create_app(
             return PlainTextResponse("not found", status_code=404)
         return FileResponse(f, media_type=TYPES.get(f.suffix, "application/octet-stream"))
 
+    server = mcp.build(settings, launcher, user, cd)
+    mcp_http = server.streamable_http_app(
+        streamable_http_path="/mcp", stateless_http=True, json_response=True,
+        # Gate already does the host and Origin checks.
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with server.session_manager.run():
+            yield
+
     app = Starlette(
         routes=[
             Route("/", index),
@@ -366,8 +382,11 @@ def create_app(
             Route("/runs/{path:path}", run_file),
             Route("/archive", archive, methods=["POST"]),
             Mount("/replay", StaticFiles(directory=HERE / "static/replay")),
+            *mcp_http.routes,
         ],
+        lifespan=lifespan,
     )
+    app.state.settings, app.state.mcp, app.state.launcher = settings, server, launcher
     app.add_middleware(Gate, settings=settings, jwks=jwks)
     return app
 

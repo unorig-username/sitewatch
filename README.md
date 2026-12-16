@@ -24,6 +24,14 @@ RUNS_DIR=/work/runs PUBLIC_BASE_URL= uvicorn --factory sitewatch.web:app
 
 Set `REQUIRE_ACCESS_JWT=1`, `CF_ACCESS_TEAM_DOMAIN` (for example `myteam.cloudflareaccess.com`), `CF_ACCESS_AUD` and `FORM_SECRET` in production: every request except `GET /healthz` then needs a valid Cloudflare Access JWT. "Archive now" (`POST /archive`) creates a Job from the `archive` CronJob in namespace `sitewatch`, so the pod's service account needs `get` on that CronJob and `list`/`create`/`get` on Jobs. Outside single-host mode it only works with Access enabled.
 
+## MCP server
+
+`sitewatch serve --host 0.0.0.0 --port 8080 [--require-access-jwt]` runs the same app under uvicorn (proxy headers are not trusted). AI clients reach Streamable HTTP (stateless, JSON responses) at `/mcp`. Tools: `list_watches`, `get_watch_history`, `get_diff`, `add_watch`, `list_runs`, `get_run`, `archive_now`, `run_status`.
+
+- `MCP_BASE_URL` (https, its own host) serves only `/mcp` and `/healthz`; the app and replay hosts answer 404 for `/mcp`. In single-host mode leave it empty and `/mcp` is on the one host.
+- With Access on, `/mcp` needs a `Cf-Access-Jwt-Assertion` for `CF_ACCESS_MCP_AUD` (or `CF_ACCESS_AUD` when unset; both accept a comma-separated list), otherwise 401. A request with an `Origin` other than `MCP_BASE_URL` gets 403.
+- `add_watch` and `archive_now` share the rate limit and URL rules of "Archive now". `CD_URL` and `CD_API_KEY` point at changedetection.io; the client is built on first use.
+
 ### Vendored replayweb.page 2.5.8
 
 `src/sitewatch/static/replay/ui.js` and `sw.js` come from the npm package

@@ -165,3 +165,10 @@ def stamps(runs_dir: Path, before: str | None = None) -> list[str]:
 def load(runs_dir: Path, limit: int | None = None, before: str | None = None) -> list[RunStatus]:
     """Newest first. Only status.json is read, never a WACZ."""
     return [read(runs_dir / n) for n in stamps(runs_dir, before)[:limit]]
+
+
+def get(runs_dir: Path, stamp: str) -> RunStatus | None:
+    d = runs_dir / stamp
+    if not valid_stamp(stamp) or d.is_symlink() or not d.is_dir():
+        return None
+    return read(d)

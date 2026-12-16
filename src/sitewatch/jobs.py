@@ -1,13 +1,17 @@
 """On-demand archive Jobs, copied from the archive CronJob's jobTemplate."""
 
 import ipaddress
+import logging
 import re
 import socket
+import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 from kubernetes import client as k8s
+from kubernetes.client.exceptions import ApiException
 
 MAX_URLS = 50
 MAX_URL_LEN = 2048
@@ -21,7 +25,20 @@ HOSTNAME = re.compile(r"[A-Za-z0-9.-]+")
 FORBIDDEN = re.compile(r"[\x00-\x20\x7f\\$,]|\s")
 
 
+log = logging.getLogger(__name__)
+MANUAL_JOB_INTERVAL = 120
+BUSY = "an archive job was started recently; try again in two minutes"
+
+
 class JobBusy(Exception):
+    pass
+
+
+class RateLimited(Exception):
+    pass
+
+
+class StartFailed(Exception):
     pass
 
 
@@ -132,3 +149,61 @@ def create_archive_job(urls: list[str] | None, batch: k8s.BatchV1Api, ns: str = 
 def job_status(name: str, batch: k8s.BatchV1Api, ns: str = "sitewatch") -> dict:
     s = batch.read_namespaced_job(name, ns).status
     return {"name": name, "active": s.active or 0, "succeeded": s.succeeded or 0, "failed": s.failed or 0}
+
+
+class Launcher:
+    """Starts manual archive Jobs for POST /archive and the MCP tools, behind one shared rate limit."""
+
+    def __init__(self, https_only: bool, batch: k8s.BatchV1Api | None = None,
+                 resolve: Callable = socket.getaddrinfo, clock: Callable[[], float] = time.time):
+        self.https_only, self._batch, self.resolve, self.clock = https_only, batch, resolve, clock
+        self._lock = threading.Lock()
+        self._last: float | None = None
+        self._by_email: dict[str, float] = {}
+
+    def batch(self) -> k8s.BatchV1Api:
+        if self._batch is None:
+            from kubernetes import config
+
+            config.load_incluster_config()
+            self._batch = k8s.BatchV1Api()
+        return self._batch
+
+    def _limited(self, email: str, now: float) -> bool:
+        recent = lambda t: t is not None and now - t < MANUAL_JOB_INTERVAL
+        return recent(self._last) or recent(self._by_email.get(email))
+
+    def check(self, email: str) -> None:
+        """Cheap early refusal, before any DNS lookup."""
+        if self._limited(email, self.clock()):
+            raise RateLimited(BUSY)
+
+    def run_limited[T](self, email: str, fn: Callable[[float], T]) -> T:
+        """Run fn(now) and use up the slot, unless this user or anyone started something recently."""
+        self.check(email)
+        with self._lock:
+            now = self.clock()
+            if self._limited(email, now):
+                raise RateLimited(BUSY)
+            result = fn(now)
+            self._last = self._by_email[email] = now
+        return result
+
+    def start(self, urls: list[str], email: str) -> str:
+        """Raises RateLimited, ValueError (bad URL), JobBusy or StartFailed."""
+        self.check(email)
+        check_hosts(validate_urls(urls, https_only=self.https_only), self.resolve)
+        return self.run_limited(email, lambda now: self._create(urls, now))
+
+    def _create(self, urls: list[str], now: float) -> str:
+        try:
+            return create_archive_job(urls, self.batch(), now=datetime.fromtimestamp(now, UTC))
+        except JobBusy:
+            raise
+        except ApiException as e:
+            if e.status == 409:
+                raise JobBusy("an archive job with this name already exists") from None
+            log.warning("creating archive job failed: Kubernetes API status %s", e.status)
+        except Exception as e:  # noqa: BLE001  any client failure (config, urllib3 retries) is a plain error
+            log.warning("creating archive job failed: %s", type(e).__name__)
+        raise StartFailed("could not start the archive job")

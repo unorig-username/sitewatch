@@ -31,9 +31,12 @@ class CDClient:
             raise CDError(r.status_code, r.text)
         return r
 
+    def watch_index(self, tag: str | None = None) -> dict[str, dict]:
+        """Watches keyed by uuid, as the API returns them."""
+        return self._req("GET", "/watch", params={"tag": tag} if tag else None).json()
+
     def watches(self, tag: str | None = None) -> list[dict]:
-        r = self._req("GET", "/watch", params={"tag": tag} if tag else None)
-        return list(r.json().values())
+        return list(self.watch_index(tag).values())
 
     def archive_targets(self) -> list[Target]:
         found: dict[str, Target] = {}

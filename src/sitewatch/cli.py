@@ -30,6 +30,20 @@ def _seal(args: argparse.Namespace) -> int:
     return 1 if st["state"] == "failed" else 0
 
 
+def _serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from sitewatch.web import Settings, create_app
+
+    env = dict(os.environ)
+    if args.require_access_jwt:
+        env["REQUIRE_ACCESS_JWT"] = "1"
+    # proxy_headers off: request.client stays the real peer, which the dev loopback check relies on.
+    uvicorn.run(create_app(Settings.from_env(env)), host=args.host, port=args.port, proxy_headers=False,
+                access_log=True, server_header=False)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="sitewatch")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -39,6 +53,11 @@ def main(argv: list[str] | None = None) -> None:
     sl = sub.add_parser("seal", help="hash, timestamp, upload and submit this run")
     sl.add_argument("--runs-dir", default="/runs")
     sl.set_defaults(fn=_seal)
+    sv = sub.add_parser("serve", help="serve the status page, replay and MCP endpoint")
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8080)
+    sv.add_argument("--require-access-jwt", action="store_true", help="same as REQUIRE_ACCESS_JWT=1")
+    sv.set_defaults(fn=_serve)
     args = p.parse_args(argv)
     if rc := args.fn(args):
         sys.exit(rc)
