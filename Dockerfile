@@ -16,6 +16,9 @@ LABEL org.opencontainers.image.source="https://github.com/unorig-username/sitewa
       org.opencontainers.image.description="Watch websites for changes and keep verifiable archives" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="${REVISION}"
+# Pick up Debian security fixes newer than the pinned base, and drop pip (unused at runtime, vendors a flagged setuptools).
+RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /usr/local/lib/python3.14/site-packages/pip* /usr/local/bin/pip*
 RUN groupadd --gid 10001 sitewatch && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin sitewatch
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/ots /opt/ots
