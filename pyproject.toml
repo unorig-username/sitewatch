@@ -1,0 +1,30 @@
+[project]
+name = "sitewatch"
+version = "0.1.0"
+description = "Watch websites for changes and keep verifiable archives"
+readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "unorig-username", email = "75267904+unorig-username@users.noreply.github.com" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "httpx>=0.29.0",
+]
+
+[project.scripts]
+sitewatch = "sitewatch.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.5,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "respx>=0.23.1",
+    "ruff>=0.17.7",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
