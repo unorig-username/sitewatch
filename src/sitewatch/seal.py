@@ -186,9 +186,12 @@ def upgrade_stamps(
     r2: R2 | None = None,
     budget_s: float = 600,
     clock: Callable[[], float] = time.monotonic,
+    skip: str | None = None,
 ) -> int:
     deadline, n = clock() + budget_s, 0
     for sp in sorted(runs_dir.glob("*/status.json")):
+        if sp.parent.name == skip:
+            continue
         if clock() >= deadline:
             print("sitewatch: upgrade_stamps out of time, rest waits for the next run", file=sys.stderr)
             break
@@ -198,16 +201,37 @@ def upgrade_stamps(
                 continue
             st = json.loads(sp.read_text())
             w = st.get("wacz") or {}
-            name, path = w.get("ots"), w.get("path")
+            state, path = w.get("ots_state"), w.get("path")
+            name = Path(path).name + ".ots" if state == "error" and isinstance(path, str) else w.get("ots")
             if not isinstance(name, str) or not isinstance(path, str) or Path(name).name != name:
                 continue
-            state = w.get("ots_state")
-            if not (state == "pending" or (state == "complete" and w.get("ots_r2") != "uploaded")):
+            if state not in ("pending", "error") and not (state == "complete" and w.get("ots_r2") != "uploaded"):
                 continue
-            ots_f = d / Path(path).parent / name
-            if ots_f.is_symlink() or not ots_f.is_file() or not ots_f.resolve().is_relative_to(d.resolve()):
+            ots_f, wacz_f = d / Path(path).parent / name, d / path
+            if any(f.is_symlink() or not f.resolve().is_relative_to(d.resolve()) for f in (ots_f, wacz_f)):
                 continue
-            if state == "pending":
+            if state == "error" and not ots_f.exists():
+                # the stamp failed when sealed: retry it, but only for the exact bytes that were hashed
+                if not wacz_f.is_file() or _sha(wacz_f) != w.get("sha256"):
+                    continue
+                rc, _ = ots(["stamp", str(wacz_f)])
+                if rc != 0 or not ots_f.is_file():
+                    continue
+                w.update(ots=name, ots_state="pending", ots_r2="pending")
+                w.pop("ots_error", None)
+                if r2:
+                    try:
+                        _put(r2, ots_f, f"runs/{d.name}/{name}")
+                        w["ots_r2"] = "uploaded"
+                    except Exception as e:  # noqa: BLE001
+                        print(f"sitewatch: upload of retried proof failed: {_err(e)}", file=sys.stderr)
+                write_status(d, st)
+                if r2:
+                    _put_snapshot(r2, sp, f"runs/{d.name}/")
+                continue
+            if not ots_f.is_file():
+                continue
+            if state in ("pending", "error"):
                 _, out = ots(["upgrade", str(ots_f)])
                 if "Timestamp complete" not in out:
                     continue
@@ -267,7 +291,7 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
     # hash, then keep the existing proof only if it was made for exactly this hash
     sha = _sha(wacz)
     old = sha_f.read_text().split()[0] if sha_f.is_file() and sha_f.read_text().strip() else None
-    restamped = old is not None and old != sha
+    restamped = (old is not None and old != sha) or (old is None and ots_f.is_file())
     if old != sha or not ots_f.is_file():
         tag = f".superseded-{_now(compact=True)}"
         for f in (sha_f, ots_f):
@@ -291,6 +315,7 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
         st["wacz"]["ots_error"] = wayback.clean(out.strip()[-500:])
 
     log = run_dir.parent / "hashes.log"
+    _unlink_link(log)
     entry = f"{sha}  {stamp}/{wacz.name}"
     lines = log.read_text().splitlines() if log.is_file() else []
     st["wacz_changed"] = any(f"  {stamp}/{wacz.name}  " in ln and not ln.startswith(entry + "  ") for ln in lines)
@@ -371,7 +396,7 @@ def seal(
 ) -> dict:
     r2 = None if cfg.r2_problem else (r2 or BotoR2(cfg))
     try:
-        upgrade_stamps(run_dir.parent, ots=ots, r2=r2, clock=clock)
+        upgrade_stamps(run_dir.parent, ots=ots, r2=r2, clock=clock, skip=run_dir.name)
     except Exception as e:  # noqa: BLE001, never let old stamps block sealing this run
         print(f"sitewatch: upgrade_stamps failed: {_err(e, cfg.r2_account_id)}", file=sys.stderr)
 
@@ -382,13 +407,6 @@ def seal(
     except Exception as e:  # noqa: BLE001
         st["state"], st["error"] = "failed", _err(e, cfg.r2_account_id)
     write_status(run_dir, st)
-    if r2 and st["r2"] and st["r2"]["ok"]:
-        try:
-            st["r2"]["files"]["status"] = _put_snapshot(r2, run_dir / "status.json", st["r2"]["prefix"])
-        except Exception as e:  # noqa: BLE001
-            st["r2"].update(ok=False, error=f"status.json: {_err(e, cfg.r2_account_id)}")
-            st["r2"]["files"]["status"] = "error"
-            st["state"] = "partial"
 
     failed = st["state"] == "failed"
     nt = st["notify"]
@@ -410,5 +428,15 @@ def seal(
             nt["heartbeat"] = "fail sent" if failed else "ok sent"
         except Exception as e:  # noqa: BLE001, the ping URL is a secret, so only the error type is kept
             nt["heartbeat"] = f"error: {type(e).__name__}"
+    # always leave a write-once status snapshot in R2, failed runs included
+    if r2 and st["state"] != "empty":
+        st["status_upload"] = "pending"
+        write_status(run_dir, st)
+        try:
+            st["status_upload"] = _put_snapshot(r2, run_dir / "status.json", f"runs/{run_dir.name}/")
+        except Exception as e:  # noqa: BLE001
+            st["status_upload"] = f"error: {_err(e, cfg.r2_account_id)}"
+            if st["state"] == "ok":
+                st["state"] = "partial"
     write_status(run_dir, st)
     return st

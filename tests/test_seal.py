@@ -138,7 +138,7 @@ def test_reseal_same_wacz_keeps_proof_and_is_ok(tmp_path):
     seal(d, CFG, **f.kw())
     proof = (d / f"collections/{STAMP}/{WACZ}.ots").read_bytes()
     st = seal(d, CFG, **f.kw())
-    assert st["state"] == "ok" and [c[0] for c in f.ots_calls if c[0] == "stamp"] == ["stamp"]
+    assert st["state"] == "ok" and [c[0] for c in f.ots_calls] == ["stamp"]  # own stamp not upgraded
     assert (d / f"collections/{STAMP}/{WACZ}.ots").read_bytes() == proof
     assert len((tmp_path / "hashes.log").read_text().splitlines()) == 1
     assert {k: v for k, v in st["r2"]["files"].items() if k != "status"} == dict.fromkeys(
@@ -164,6 +164,7 @@ def test_reseal_changed_wacz_restamps_and_flags(tmp_path):
     assert len((tmp_path / "hashes.log").read_text().splitlines()) == 2
     assert st["r2"]["files"][WACZ] == "error" and "different content" in st["r2"]["error"]
     assert st["r2"]["files"]["manifest.json"] == "exists" and st["r2"]["ok"] is False
+    assert f.keys[-1].startswith(P + "status-") and st["status_upload"] == "uploaded"
 
 
 @respx.mock
@@ -273,7 +274,8 @@ def test_seal_missing_wacz_fails_loudly(tmp_path):
     st = seal(d, CFG, **f.kw())
     assert st["state"] == "failed" and "WACZ" in st["error"] and "17" in st["error"]
     assert fail.called and len(f.alerts) == 1 and STAMP in f.alerts[0][0]
-    assert f.keys == [] and f.ots_calls == []
+    assert f.keys == [P + "status.json"] and f.ots_calls == [] and st["status_upload"] == "uploaded"
+    assert json.loads(f.r2.bodies[P + "status.json"])["notify"] == {"apprise": "sent", "heartbeat": "fail sent"}
     assert st["notify"] == {"apprise": "sent", "heartbeat": "fail sent"}
     assert json.loads((d / "status.json").read_text())["state"] == "failed"
 
@@ -288,7 +290,7 @@ def test_symlinks_refused(tmp_path):
     respx.get(HC + "/fail").mock(return_value=httpx.Response(200))
     f = Fakes()
     st = seal(d, CFG, **f.kw())
-    assert st["state"] == "failed" and "symlink" in st["error"] and f.ots_calls == [] and f.keys == []
+    assert st["state"] == "failed" and "symlink" in st["error"] and f.ots_calls == [] and f.keys == [P + "status.json"]
     assert outside.read_bytes() == b"secret" and not (d / "status.json").is_symlink()
 
 
@@ -365,3 +367,40 @@ def test_upgrade_stamps_rejects_unsafe_names_and_budget(tmp_path):
     assert upgrade_stamps(tmp_path, ots=f.ots) == 0 and f.ots_calls == []
     t = iter([0, 1000])
     assert upgrade_stamps(tmp_path, ots=f.ots, budget_s=10, clock=lambda: next(t)) == 0 and f.ots_calls == []
+
+
+@respx.mock
+def test_failed_status_upload_keeps_failed_state(tmp_path):
+    d = make_run(tmp_path, wacz=False)
+    respx.get(HC + "/fail").mock(return_value=httpx.Response(200))
+    st = seal(d, CFG, **Fakes(r2=FakeR2(fail_on="status.json")).kw())
+    assert st["state"] == "failed" and st["status_upload"].startswith("error: RuntimeError")
+
+
+def test_restamped_when_sidecar_missing_but_ots_exists(tmp_path):
+    d = make_run(tmp_path, pages=False)
+    (d / f"collections/{STAMP}/{WACZ}.ots").write_bytes(b"stray proof")
+    st = seal(d, SealConfig.from_env({}), **Fakes().kw())
+    assert st["wacz"]["restamped"] is True
+    assert len(list((d / f"collections/{STAMP}").glob(f"{WACZ}.ots.superseded-*"))) == 1
+
+
+def test_hashes_log_symlink_is_replaced(tmp_path):
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.log"
+    outside.write_text("keep\n")
+    d = make_run(tmp_path, pages=False)
+    (tmp_path / "hashes.log").symlink_to(outside)
+    seal(d, SealConfig.from_env({}), **Fakes().kw())
+    assert outside.read_text() == "keep\n" and not (tmp_path / "hashes.log").is_symlink()
+    assert (tmp_path / "hashes.log").read_text().count(WACZ) == 1
+
+
+def test_upgrade_stamps_retries_failed_stamp(tmp_path):
+    d = make_run(tmp_path, pages=False)
+    f = Fakes()
+    st = seal(d, SealConfig.from_env({}), **f.kw(ots=lambda args: (1, "calendar down")))
+    assert st["wacz"]["ots_state"] == "error" and st["wacz"]["ots"] is None
+    assert upgrade_stamps(tmp_path, ots=f.ots, r2=f.r2) == 0
+    w = json.loads((d / "status.json").read_text())["wacz"]
+    assert (w["ots"], w["ots_state"], w["ots_r2"]) == (f"{WACZ}.ots", "pending", "uploaded")
+    assert f.ots_calls[0][0] == "stamp" and f.keys == [P + f"{WACZ}.ots", P + "status.json"]
