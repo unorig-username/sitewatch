@@ -6,9 +6,16 @@ from urllib.parse import urlencode
 
 import pytest
 from kubernetes import client as k8s
+from kubernetes.client.exceptions import ApiException
 from starlette.testclient import TestClient
 
-from sitewatch.jobs import JobBusy, create_archive_job, job_status
+from sitewatch.jobs import (
+    JobBusy,
+    _set_env,
+    create_archive_job,
+    job_status,
+    validate_urls,
+)
 from sitewatch.web import Settings, create_app
 
 from .test_access import AUD, TEAM, FakeJWKS, tok
@@ -114,7 +121,11 @@ T0 = NOW.timestamp()
 PUBLIC = {"example.com": "93.184.215.14", "example.org": "93.184.215.15"}
 
 
+RESOLVED = []
+
+
 def resolver(host, *a, **kw):
+    RESOLVED.append(host)
     ip = PUBLIC.get(host) or {"evil.example.com": "10.1.2.3", "rebind.example.com": "100.64.0.1"}.get(host)
     if ip is None:
         raise socket.gaierror("nope")
@@ -235,10 +246,101 @@ def test_archive_not_on_replay_host(tmp_path):
 def test_archive_dev_mode(tmp_path):
     b = FakeBatch()
     s = Settings(runs_dir=tmp_path)
-    c = TestClient(create_app(s, batch=b, resolve=resolver, clock=Clock()), follow_redirects=False)
-    h = {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"}
+    c = TestClient(create_app(s, batch=b, resolve=resolver, clock=Clock()), base_url="http://localhost",
+                   follow_redirects=False)
+    h = {"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"}
     r = c.post("/archive", data={"urls": "http://example.com/", "token": form_token("dev", T0, s.form_secret)},
                headers=h)
     assert r.status_code == 303 and r.headers["location"] == "/?started=archive-manual-20261216123456"
     r = c.post("/archive", data={"token": "x"}, headers={**h, "Origin": "http://other"})
     assert r.status_code == 403
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com/$(CD_API_KEY)", "https://169.254.169.254\\x.example.com/", "https://faß.de/",
+    "https://exa\tmple.com/", "https://example.com/\x7f", "https://example.com/\x01", "https://example.com/a\\b",
+    "https://exa_mple.com/", "https://[not-ip]/",
+])
+def test_validate_rejects_dangerous_urls(url):
+    with pytest.raises(ValueError):
+        validate_urls([url])
+
+
+def test_validate_accepts_ipv6_literal_and_plain_hosts():
+    assert validate_urls(["https://[2606:4700::1]/", "https://Sub-1.Example.com:8443/p?q=1#f"])
+
+
+def test_set_env_escapes_dollar():
+    c = k8s.V1Container(name="plan", env=[k8s.V1EnvVar(name="X", value="$(KEEP)")])
+    _set_env(c, {"ARCHIVE_URLS": "https://example.com/$(CD_API_KEY)"})
+    assert {e.name: e.value for e in c.env} == {"X": "$(KEEP)", "ARCHIVE_URLS": "https://example.com/$$(CD_API_KEY)"}
+
+
+def test_owner_reference_has_no_block_owner_deletion():
+    b = FakeBatch()
+    create_archive_job(None, b, now=NOW)
+    ref = b.created[0][1].metadata.owner_references[0]
+    assert ref.controller is True and ref.uid == "uid-1" and ref.block_owner_deletion is None
+
+
+def test_archive_single_host_needs_localhost(tmp_path):
+    b = FakeBatch()
+    s = Settings(runs_dir=tmp_path)
+    c = TestClient(create_app(s, batch=b, resolve=resolver, clock=Clock()), follow_redirects=False)
+    h = {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"}
+    r = c.post("/archive", data={"token": form_token("dev", T0, s.form_secret)}, headers=h)
+    assert r.status_code == 403 and b.created == []
+    assert 'name="urls"' not in c.get("/").text
+    for base in ("http://127.0.0.1", "http://[::1]:8000"):
+        c = TestClient(create_app(s, batch=FakeBatch(), resolve=resolver, clock=Clock()), base_url=base,
+                       follow_redirects=False)
+        r = c.post("/archive", data={"token": form_token("dev", T0, s.form_secret)},
+                   headers={**h, "Origin": base})
+        assert r.status_code == 303, base
+
+
+def test_index_hides_form_without_access(tmp_path):
+    s = Settings(runs_dir=tmp_path, public_base_url=APP, replay_base_url="https://replay.example.com")
+    t = TestClient(create_app(s), base_url=APP).get("/").text
+    assert 'name="urls"' not in t and "Archive now is disabled" in t
+
+
+def test_archive_non_ascii_token_is_403(tmp_path):
+    c, _b, _ = setup(tmp_path)
+    assert post(c, token="é").status_code == 403
+
+
+def test_rate_limit_checked_before_dns(tmp_path):
+    c, _b, clock = setup(tmp_path)
+    assert post(c).status_code == 303
+    RESOLVED.clear()
+    clock.t = T0 + 10
+    assert post(c, "https://example.org/", t=clock.t).status_code == 429
+    assert RESOLVED == []
+
+
+def test_archive_name_collision_is_409(tmp_path):
+    c, b, _ = setup(tmp_path)
+    def boom(ns, body):
+        raise ApiException(status=409, reason="AlreadyExists")
+    b.create_namespaced_job = boom
+    assert post(c).status_code == 409
+
+
+def test_archive_k8s_failure_is_502(tmp_path):
+    c, b, _ = setup(tmp_path)
+    def boom(ns, body):
+        raise ApiException(status=500, reason="secret internals")
+    b.create_namespaced_job = boom
+    r = post(c)
+    assert r.status_code == 502 and "internals" not in r.text and "Traceback" not in r.text
+
+
+def test_archive_no_cluster_config_is_502(tmp_path, monkeypatch):
+    monkeypatch.delenv("KUBERNETES_SERVICE_HOST", raising=False)
+    s = Settings(runs_dir=tmp_path, public_base_url=APP, replay_base_url="https://replay.example.com",
+                 require_access_jwt=True, cf_access_team_domain=TEAM, cf_access_aud=AUD, form_secret=SECRET)
+    c = TestClient(create_app(s, jwks=FakeJWKS(), resolve=resolver, clock=Clock()), base_url=APP,
+                   follow_redirects=False)
+    r = post(c)
+    assert r.status_code == 502 and "Traceback" not in r.text

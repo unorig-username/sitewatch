@@ -3,12 +3,16 @@
 {% block body %}
 <h1>sitewatch</h1>
 {% if started %}<p class="card">Started archive job <code>{{ started }}</code>.</p>{% endif %}
+{% if can_archive %}
 <form class="card" method="post" action="{{ base }}/archive">
   <label for="urls"><strong>Archive now</strong> <span class="mut">(optional: one URL per line; empty archives the usual set)</span></label>
   <textarea id="urls" name="urls" placeholder="https://example.com/"></textarea>
   <input type="hidden" name="token" value="{{ token }}">
   <button type="submit">Archive now</button>
 </form>
+{% else %}
+<p class="card mut">Archive now is disabled: it needs Cloudflare Access (REQUIRE_ACCESS_JWT=1) or a local dev server.</p>
+{% endif %}
 <table>
 <thead><tr><th>Run (UTC)</th><th>State</th><th>Crawled</th><th>Wayback</th><th class="wide">WACZ</th><th class="wide">SHA-256</th><th>OTS</th></tr></thead>
 <tbody>

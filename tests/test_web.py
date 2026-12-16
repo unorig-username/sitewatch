@@ -40,7 +40,7 @@ def rd(tmp_path):
 
 
 def client(rd):
-    return TestClient(create_app(Settings(runs_dir=rd)))
+    return TestClient(create_app(Settings(runs_dir=rd)), base_url="http://localhost")
 
 
 def test_index_lists_runs_newest_first(rd):

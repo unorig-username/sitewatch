@@ -1,6 +1,7 @@
 """On-demand archive Jobs, copied from the archive CronJob's jobTemplate."""
 
 import ipaddress
+import re
 import socket
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -12,6 +13,10 @@ MAX_URLS = 50
 MAX_URL_LEN = 2048
 BLOCKED_SUFFIXES = (".svc", ".cluster.local", ".internal", ".local")
 CGNAT = ipaddress.ip_network("100.64.0.0/10")
+# ASCII only: browsers, getaddrinfo and IDNA codecs disagree on anything else (backslash, ß, ...).
+HOSTNAME = re.compile(r"[A-Za-z0-9.-]+")
+# `$` would let Kubernetes expand $(VAR) from the container env; `,` splits ARCHIVE_URLS.
+FORBIDDEN = re.compile(r"[\x00-\x20\x7f\\$,]|\s")
 
 
 class JobBusy(Exception):
@@ -23,13 +28,28 @@ def validate_urls(urls: list[str], https_only: bool = False) -> list[str]:
         raise ValueError(f"at most {MAX_URLS} URLs")
     schemes = ("https",) if https_only else ("http", "https")
     for u in urls:
-        p = urlsplit(u)
         if not u or len(u) > MAX_URL_LEN:
             raise ValueError(f"bad URL length: {u[:80]!r}")
-        # ARCHIVE_URLS is comma-joined, so a comma or whitespace would split one URL into two.
-        if p.scheme not in schemes or not p.hostname or "@" in p.netloc or any(c in u for c in ", \t\r\n"):
-            raise ValueError(f"invalid URL (need {' or '.join(schemes)}, no credentials): {u[:80]!r}")
+        if FORBIDDEN.search(u):
+            raise ValueError(f"URL contains a forbidden character (space, control, backslash, $ or comma): {u[:80]!r}")
+        try:
+            p = urlsplit(u)
+            host = p.hostname or ""
+            _ = p.port  # raises ValueError on a bad port
+        except ValueError:
+            raise ValueError(f"invalid URL: {u[:80]!r}") from None
+        if p.scheme not in schemes or "@" in p.netloc or not _valid_host(p.netloc, host):
+            raise ValueError(f"invalid URL (need {' or '.join(schemes)}, ASCII host, no credentials): {u[:80]!r}")
     return urls
+
+
+def _valid_host(netloc: str, host: str) -> bool:
+    if netloc.startswith("["):
+        try:
+            return ipaddress.ip_address(host).version == 6
+        except ValueError:
+            return False
+    return bool(HOSTNAME.fullmatch(host)) and host.strip(".") != ""
 
 
 def _bad_ip(a: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -62,7 +82,8 @@ def check_hosts(urls: list[str], resolve: Callable = socket.getaddrinfo) -> None
 
 def _set_env(container: k8s.V1Container, values: dict[str, str]) -> None:
     keep = [e for e in container.env or [] if e.name not in values]
-    container.env = keep + [k8s.V1EnvVar(name=k, value=v) for k, v in values.items()]
+    # $$ is a literal $ to Kubernetes, so no $(VAR) in a value can pull in another env var.
+    container.env = keep + [k8s.V1EnvVar(name=k, value=v.replace("$", "$$")) for k, v in values.items()]
 
 
 def _one(containers, name: str) -> k8s.V1Container:
@@ -93,10 +114,9 @@ def create_archive_job(urls: list[str] | None, batch: k8s.BatchV1Api, ns: str = 
             name=name, namespace=ns,
             labels={**(meta.labels or {}), "sitewatch/trigger": "manual"},
             annotations={**(meta.annotations or {}), "cronjob.kubernetes.io/instantiate": "manual"},
-            # same owner reference kubectl create job --from=cronjob/... sets
+            # Owned by the CronJob, so its history limits clean manual Jobs up too.
             owner_references=[k8s.V1OwnerReference(api_version="batch/v1", kind="CronJob", name=cj.metadata.name,
-                                                   uid=cj.metadata.uid, controller=True,
-                                                   block_owner_deletion=True)],
+                                                   uid=cj.metadata.uid, controller=True)],
         ),
     )
     batch.create_namespaced_job(ns, job)

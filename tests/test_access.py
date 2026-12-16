@@ -101,3 +101,20 @@ def test_gate_404_not_publicly_cached(tmp_path):
     assert r.status_code == 404 and r.headers["cache-control"] == "private, no-store"
     r = TestClient(app, base_url="https://unknown.example.com").get("/replay/ui.js")
     assert r.status_code == 404 and r.headers["cache-control"] == "private, no-store"
+
+
+class BrokenJWKS:
+    def get_signing_key_from_jwt(self, token):
+        raise jwt.PyJWTError("jwks fetch failed")
+
+
+def test_gate_jwks_failure_is_403(tmp_path):
+    app = create_app(settings(tmp_path), jwks=BrokenJWKS())
+    r = TestClient(app, base_url="https://app.example.com").get("/", headers={"Cf-Access-Jwt-Assertion": tok()})
+    assert r.status_code == 403
+
+
+def test_jwks_client_settings():
+    from sitewatch.access import jwks_client
+    c = jwks_client(TEAM)
+    assert c.uri == f"https://{TEAM}/cdn-cgi/access/certs" and c.timeout == 5 and c.jwk_set_cache is not None

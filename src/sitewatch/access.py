@@ -10,7 +10,9 @@ class JWKSource(Protocol):
 
 
 def jwks_client(team_domain: str) -> jwt.PyJWKClient:
-    return jwt.PyJWKClient(f"https://{team_domain}/cdn-cgi/access/certs", cache_keys=True, lifespan=3600)
+    return jwt.PyJWKClient(
+        f"https://{team_domain}/cdn-cgi/access/certs", cache_keys=False, lifespan=3600, timeout=5
+    )
 
 
 def verify_access_jwt(token: str, team_domain: str, audience: str, jwks: JWKSource) -> str:

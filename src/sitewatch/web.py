@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import os
 import re
 import secrets
@@ -62,6 +63,8 @@ HOST_RULES = {
 
 
 LOCAL = {"localhost", "127.0.0.1"}
+DEV_HOSTS = {"localhost", "127.0.0.1", "::1"}
+log = logging.getLogger(__name__)
 JOB_NAME = re.compile(r"archive-manual-[0-9]{14}")
 MAX_FORM_BYTES = 256 * 1024
 MANUAL_JOB_INTERVAL = 120
@@ -189,7 +192,7 @@ class Gate:
                 email = await run_in_threadpool(
                     access.verify_access_jwt, token, self.s.cf_access_team_domain, self.s.cf_access_aud, self.jwks
                 )
-            except jwt.InvalidTokenError:
+            except jwt.PyJWTError:
                 return await self.deny(scope, receive, send, 403, "forbidden")
             scope.setdefault("state", {})["access_email"] = email
 
@@ -250,15 +253,23 @@ def create_app(
         started = request.query_params.get("started", "")
         return page(request, "index.html", {
             "runs": shown, "more": more, "started": started if JOB_NAME.fullmatch(started) else None,
+            "can_archive": user(request) is not None,
             "token": settings.form_token(user(request) or "dev", clock()),
         })
 
     def user(request: Request) -> str | None:
         email = getattr(request.state, "access_email", None)
-        return email or ("dev" if settings.single_host and not settings.require_access_jwt else None)
+        if email or settings.require_access_jwt:
+            return email
+        # Without Access only a single-host dev server reached as localhost may start jobs.
+        return "dev" if settings.single_host and request.url.hostname in DEV_HOSTS else None
 
     k8s_batch = [batch]
-    guard = {"lock": threading.Lock(), "last": None}
+    guard = {"lock": threading.Lock(), "last": None, "by_email": {}}
+
+    def limited(email: str, now: float) -> bool:
+        recent = lambda t: t is not None and now - t < MANUAL_JOB_INTERVAL
+        return recent(guard["last"]) or recent(guard["by_email"].get(email))
 
     def get_batch():
         if k8s_batch[0] is None:
@@ -268,21 +279,34 @@ def create_app(
             k8s_batch[0] = client.BatchV1Api()
         return k8s_batch[0]
 
-    def start_job(urls: list[str]) -> Response:
+    def start_job(urls: list[str], email: str) -> Response:
+        busy = PlainTextResponse("an archive job was started recently; try again in two minutes", status_code=429)
+        if limited(email, clock()):  # before DNS, so a refused request costs no lookups
+            return busy
         try:
             jobs.check_hosts(jobs.validate_urls(urls, https_only=not settings.single_host), resolve)
         except ValueError as e:
             return PlainTextResponse(str(e), status_code=400)
+        from kubernetes.client.exceptions import ApiException
+        from kubernetes.config import ConfigException
+
         with guard["lock"]:
             now = clock()
-            if guard["last"] is not None and now - guard["last"] < MANUAL_JOB_INTERVAL:
-                return PlainTextResponse("an archive job was started recently; try again in two minutes",
-                                         status_code=429)
+            if limited(email, now):
+                return busy
             try:
                 name = jobs.create_archive_job(urls, get_batch(), now=datetime.fromtimestamp(now, UTC))
             except jobs.JobBusy as e:
                 return PlainTextResponse(str(e), status_code=409)
-            guard["last"] = now
+            except ApiException as e:
+                if e.status == 409:
+                    return PlainTextResponse("an archive job with this name already exists", status_code=409)
+                log.warning("creating archive job failed: Kubernetes API status %s", e.status)
+                return PlainTextResponse("could not start the archive job", status_code=502)
+            except (ConfigException, LookupError, OSError) as e:
+                log.warning("creating archive job failed: %s", type(e).__name__)
+                return PlainTextResponse("could not start the archive job", status_code=502)
+            guard["last"] = guard["by_email"][email] = now
         return RedirectResponse(f"{base}/?started={name}", status_code=303)
 
     async def archive(request: Request) -> Response:
@@ -305,11 +329,11 @@ def create_app(
         email, now = user(request), clock()
         token = form.get("token", [""])[0]
         if email is None or not any(
-            hmac.compare_digest(token, settings.form_token(email, now, h)) for h in (0, 1)
+            hmac.compare_digest(token.encode(), settings.form_token(email, now, h).encode()) for h in (0, 1)
         ):
             return PlainTextResponse("form expired or invalid; reload the page", status_code=403)
         urls = [u.strip() for u in form.get("urls", [""])[0].splitlines() if u.strip()]
-        return await run_in_threadpool(start_job, urls)
+        return await run_in_threadpool(start_job, urls, email)
 
     def run_page(request: Request) -> Response:
         run = get_run(request.path_params["stamp"])
