@@ -7,72 +7,94 @@ import pytest
 import respx
 
 from sitewatch.cli import main
+from sitewatch.notify import fail_url
 from sitewatch.seal import SealConfig, seal, upgrade_stamps
 
 STAMP = "20260101T000000Z"
 URLS = ["https://example.com/a", "https://example.org/"]  # pages.jsonl holds example.org without the slash
 HC = "https://hc.example.org/ping/abc"
 SAVE = "https://web.archive.org/save"
+ACCT = "0123456789abcdef0123456789abcdef"
 CFG = SealConfig(
     ia_access="ak",
     ia_secret="sk",
-    r2_account_id="acct",
+    r2_account_id=ACCT,
     r2_access_key="rk",
     r2_secret_key="rs",
     hc_ping_url=HC,
     apprise_url="json://localhost",
 )
+P = f"runs/{STAMP}/"
+WACZ = f"{STAMP}.wacz"
+
+
+class FakeR2:
+    def __init__(self, fail_on: str | None = None):
+        self.store: dict[str, dict] = {}
+        self.keys: list[str] = []
+        self.bodies: dict[str, bytes] = {}
+        self.fail_on = fail_on
+
+    def head(self, key):
+        return self.store.get(key)
+
+    def put(self, path, key, sha256):
+        assert path.is_file() and not path.is_symlink()
+        if self.fail_on and key.endswith(self.fail_on):
+            raise RuntimeError(f"PUT https://{ACCT}.r2.cloudflarestorage.com/b/{key} failed\nretry" + "x" * 300)
+        assert key not in self.store, "bucket lock: no overwrites"
+        self.store[key] = {"size": path.stat().st_size, "sha256": sha256}
+        self.bodies[key] = path.read_bytes()
+        self.keys.append(key)
 
 
 class Fakes:
-    def __init__(self, upgrade_out="Pending confirmation in Bitcoin blockchain"):
-        self.keys: list[str] = []
+    def __init__(self, upgrade_out="Pending confirmation in Bitcoin blockchain", r2=None):
+        self.r2 = r2 or FakeR2()
         self.ots_calls: list[list[str]] = []
         self.alerts: list[tuple[str, str]] = []
         self.upgrade_out = upgrade_out
 
-    def upload(self, path, key):
-        assert path.is_file()
-        self.keys.append(key)
+    @property
+    def keys(self):
+        return self.r2.keys
 
     def ots(self, args):
         self.ots_calls.append(args)
         if args[0] == "stamp":
-            Path(args[1] + ".ots").write_bytes(b"ots")
+            Path(args[1] + ".ots").write_bytes(b"ots for " + hashlib.sha256(Path(args[1]).read_bytes()).digest())
             return 0, ""
         return 0, self.upgrade_out
 
     def alert(self, url, title, body):
         self.alerts.append((title, body))
 
-    def kw(self):
-        return {"upload": self.upload, "ots": self.ots, "alert": self.alert, "sleep": lambda s: None}
+    def kw(self, **extra):
+        return {"r2": self.r2, "ots": self.ots, "alert": self.alert, "sleep": lambda s: None, **extra}
 
 
-def make_run(tmp_path, wacz=True, pages=True, empty=False, crawled=("https://example.com/a", "https://example.org")):
+def make_run(tmp_path, wacz=True, pages=True, empty=False, crawled=("https://example.com/a", "https://example.org"), urls=URLS):
     d = tmp_path / STAMP
     c = d / "collections" / STAMP
-    (c / "pages").mkdir(parents=True)
-    (d / "urls.txt").write_text("" if empty else "".join(u + "\n" for u in URLS))
-    (d / "manifest.json").write_text(json.dumps({"stamp": STAMP, "on_demand": False, "targets": []}))
+    (c / "pages").mkdir(parents=True, exist_ok=True)
+    (d / "urls.txt").write_text("" if empty else "".join(u + "\n" for u in urls))
+    targets = [{"url": u, "scope": "page", "uuid": None, "title": ""} for u in urls]
+    (d / "manifest.json").write_text(json.dumps({"stamp": STAMP, "on_demand": False, "targets": targets}))
     if empty:
         (d / "EMPTY").write_text("")
     if wacz:
-        (c / f"{STAMP}.wacz").write_bytes(b"PK fake wacz bytes" * 100)
+        (c / WACZ).write_bytes(b"PK fake wacz bytes" * 100)
         (d / "crawl.exit").write_text("0\n")
     if pages:
         lines = [{"format": "json-pages-1.0"}, *({"url": u} for u in crawled)]
-        (c / "pages" / "pages.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+        (c / "pages" / "pages.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines) + "{not json\n")
     return d
 
 
-def mock_wayback(ok=True):
-    if ok:
-        respx.post(SAVE).mock(return_value=httpx.Response(200, json={"job_id": "spn2-1"}))
+def mock_wayback(ts="20260101000000"):
+    respx.post(SAVE).mock(return_value=httpx.Response(200, json={"job_id": "spn2-1"}))
     respx.get(f"{SAVE}/status/spn2-1").mock(
-        return_value=httpx.Response(
-            200, json={"status": "success", "timestamp": "20260101000000", "original_url": "https://example.com/a"}
-        )
+        return_value=httpx.Response(200, json={"status": "success", "timestamp": ts, "original_url": "https://example.com/a"})
     )
 
 
@@ -84,24 +106,64 @@ def test_seal_happy_path(tmp_path):
     f = Fakes()
     st = seal(d, CFG, **f.kw())
 
-    wacz = d / "collections" / STAMP / f"{STAMP}.wacz"
+    wacz = d / "collections" / STAMP / WACZ
     sha = hashlib.sha256(wacz.read_bytes()).hexdigest()
     assert st["state"] == "ok" and st["error"] is None
     assert st["wacz"]["sha256"] == sha and st["wacz"]["bytes"] == wacz.stat().st_size
-    assert st["wacz"]["ots"] == f"{STAMP}.wacz.ots" and st["wacz"]["ots_state"] == "pending"
-    p = f"runs/{STAMP}/"
-    assert f.keys == [p + f"{STAMP}.wacz", p + f"{STAMP}.wacz.sha256", p + f"{STAMP}.wacz.ots", p + "manifest.json", p + "status.json"]
-    assert st["r2"] == {"prefix": p, "ok": True, "error": None}
-    assert [(x["url"], x["crawled"], x["wayback"]["status"]) for x in st["pages"]] == [
-        (URLS[0], True, "success"),
-        (URLS[1], True, "success"),
+    assert st["wacz"]["ots"] == f"{WACZ}.ots" and st["wacz"]["ots_state"] == "pending"
+    assert st["wacz"]["ots_r2"] == "uploaded" and st["wacz"]["restamped"] is False and st["wacz_changed"] is False
+    assert f.keys == [P + WACZ, P + f"{WACZ}.sha256", P + f"{WACZ}.ots", P + "manifest.json", P + "status.json"]
+    assert f.r2.store[P + WACZ]["sha256"] == sha
+    assert st["r2"]["ok"] is True and st["r2"]["error"] is None
+    assert set(st["r2"]["files"].values()) == {"uploaded"}
+    assert [(x["url"], x["crawled"], x["wayback"]["status"], x["wayback"]["existing"]) for x in st["pages"]] == [
+        (URLS[0], True, "success", False),
+        (URLS[1], True, "success", False),
     ]
     assert st["pages"][0]["wayback"]["url"].startswith("https://web.archive.org/web/20260101000000/")
     assert json.loads((d / "status.json").read_text()) == st
-    assert (d / f"collections/{STAMP}/{STAMP}.wacz.sha256").read_text() == f"{sha}  {STAMP}.wacz\n"
+    assert st["notify"] == {"apprise": "not needed", "heartbeat": "ok sent"}
+    assert (d / f"collections/{STAMP}/{WACZ}.sha256").read_text() == f"{sha}  {WACZ}\n"
     log = (tmp_path / "hashes.log").read_text().splitlines()
-    assert len(log) == 1 and log[0].startswith(f"{sha}  {STAMP}/{STAMP}.wacz  ")
+    assert len(log) == 1 and log[0].startswith(f"{sha}  {STAMP}/{WACZ}  ")
     assert hc.calls.last.request.url == HC and not f.alerts
+
+
+@respx.mock
+def test_reseal_same_wacz_keeps_proof_and_is_ok(tmp_path):
+    d = make_run(tmp_path)
+    mock_wayback()
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    f = Fakes()
+    seal(d, CFG, **f.kw())
+    proof = (d / f"collections/{STAMP}/{WACZ}.ots").read_bytes()
+    st = seal(d, CFG, **f.kw())
+    assert st["state"] == "ok" and [c[0] for c in f.ots_calls if c[0] == "stamp"] == ["stamp"]
+    assert (d / f"collections/{STAMP}/{WACZ}.ots").read_bytes() == proof
+    assert len((tmp_path / "hashes.log").read_text().splitlines()) == 1
+    assert {k: v for k, v in st["r2"]["files"].items() if k != "status"} == dict.fromkeys(
+        [WACZ, f"{WACZ}.sha256", f"{WACZ}.ots", "manifest.json"], "exists"
+    )
+    assert f.keys[-1].startswith(P + "status-") and P + "status.json" in f.keys
+
+
+@respx.mock
+def test_reseal_changed_wacz_restamps_and_flags(tmp_path):
+    d = make_run(tmp_path)
+    mock_wayback()
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    f = Fakes()
+    seal(d, CFG, **f.kw())
+    (d / f"collections/{STAMP}/{WACZ}").write_bytes(b"different bytes")
+    st = seal(d, CFG, **f.kw())
+    coll = d / f"collections/{STAMP}"
+    assert st["wacz"]["restamped"] is True and st["wacz_changed"] is True and st["state"] == "partial"
+    assert [c[0] for c in f.ots_calls if c[0] == "stamp"] == ["stamp", "stamp"]
+    assert len(list(coll.glob(f"{WACZ}.ots.superseded-*"))) == 1
+    assert len(list(coll.glob(f"{WACZ}.sha256.superseded-*"))) == 1
+    assert len((tmp_path / "hashes.log").read_text().splitlines()) == 2
+    assert st["r2"]["files"][WACZ] == "error" and "different content" in st["r2"]["error"]
+    assert st["r2"]["files"]["manifest.json"] == "exists" and st["r2"]["ok"] is False
 
 
 @respx.mock
@@ -121,6 +183,88 @@ def test_seal_wayback_error_does_not_block_upload(tmp_path):
 
 
 @respx.mock
+def test_existing_capture_is_success_not_partial(tmp_path):
+    d = make_run(tmp_path)
+    respx.post(SAVE).mock(
+        side_effect=[
+            httpx.Response(200, json={"url": URLS[0], "message": "The same snapshot had been made 5 hours ago."}),
+            httpx.Response(200, json={"job_id": "spn2-1"}),
+        ]
+    )
+    respx.get(f"{SAVE}/status/spn2-1").mock(
+        return_value=httpx.Response(200, json={"status": "success", "timestamp": "20251231120000", "original_url": URLS[1]})
+    )
+    respx.get("https://archive.org/wayback/available").mock(
+        return_value=httpx.Response(
+            200, json={"archived_snapshots": {"closest": {"url": "https://web.archive.org/web/20251231000000/https://example.com/a"}}}
+        )
+    )
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    st = seal(d, CFG, **Fakes().kw())
+    w0, w1 = (p["wayback"] for p in st["pages"])
+    assert w0 == {
+        "status": "success",
+        "url": "https://web.archive.org/web/20251231000000/https://example.com/a",
+        "message": "The same snapshot had been made 5 hours ago.",
+        "existing": True,
+    }
+    assert w1["existing"] is True and w1["url"].startswith("https://web.archive.org/web/20251231120000/")
+    assert st["state"] == "ok"
+
+
+@respx.mock
+def test_status_written_after_each_page_and_time_budget(tmp_path):
+    d = make_run(tmp_path, urls=[*URLS, "https://example.com/c"])
+    now = [0.0]
+    seen_during_second = []
+
+    def save_side(req):
+        if seen_during_second == [] and now[0] > 0:
+            seen_during_second.append(json.loads((d / "status.json").read_text()))
+        now[0] += 100
+        return httpx.Response(200, json={"job_id": "spn2-1"})
+
+    respx.post(SAVE).mock(side_effect=save_side)
+    respx.get(f"{SAVE}/status/spn2-1").mock(
+        return_value=httpx.Response(200, json={"status": "success", "timestamp": "20260101000000", "original_url": URLS[0]})
+    )
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    cfg = SealConfig(**{**CFG.__dict__, "seal_deadline_s": 150})
+    st = seal(d, cfg, **Fakes().kw(clock=lambda: now[0]))
+    assert seen_during_second[0]["state"] == "sealing" and len(seen_during_second[0]["pages"]) == 1
+    assert seen_during_second[0]["r2"]["ok"] is True
+    assert [p["wayback"]["status"] for p in st["pages"]] == ["success", "success", "skipped"]
+    assert st["pages"][2]["wayback"]["message"] == "time budget" and st["state"] == "partial"
+
+
+@respx.mock
+def test_userinfo_urls_never_sent_and_redacted(tmp_path):
+    d = make_run(tmp_path, pages=False, urls=["https://user:pw@example.com/x"])
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    post = respx.post(SAVE)
+    f = Fakes()
+    st = seal(d, CFG, **f.kw())
+    assert not post.called
+    assert st["pages"][0]["url"] == "https://***@example.com/x"
+    assert st["pages"][0]["wayback"]["message"] == "credentials in URL" and st["state"] == "partial"
+    assert b"pw" not in f.r2.bodies[P + "manifest.json"] and b"pw" not in (d / "status.json").read_bytes()
+
+
+@respx.mock
+def test_r2_error_text_is_sanitized(tmp_path):
+    d = make_run(tmp_path, pages=False)
+    mock_wayback()
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    f = Fakes(r2=FakeR2(fail_on=".sha256"))
+    st = seal(d, CFG, **f.kw())
+    err = st["r2"]["error"]
+    assert err.startswith("RuntimeError: PUT https://<r2>/b/") and len(err) <= 200
+    assert ACCT not in err and "\n" not in err and "cloudflarestorage" not in err
+    assert st["r2"]["files"] == {WACZ: "uploaded", f"{WACZ}.sha256": "error", f"{WACZ}.ots": "uploaded", "manifest.json": "uploaded"}
+    assert st["state"] == "partial"
+
+
+@respx.mock
 def test_seal_missing_wacz_fails_loudly(tmp_path):
     d = make_run(tmp_path, wacz=False)
     (d / "crawl.exit").write_text("17\n")
@@ -130,7 +274,22 @@ def test_seal_missing_wacz_fails_loudly(tmp_path):
     assert st["state"] == "failed" and "WACZ" in st["error"] and "17" in st["error"]
     assert fail.called and len(f.alerts) == 1 and STAMP in f.alerts[0][0]
     assert f.keys == [] and f.ots_calls == []
+    assert st["notify"] == {"apprise": "sent", "heartbeat": "fail sent"}
     assert json.loads((d / "status.json").read_text())["state"] == "failed"
+
+
+@respx.mock
+def test_symlinks_refused(tmp_path):
+    outside = tmp_path / "outside.bin"
+    outside.write_bytes(b"secret")
+    d = make_run(tmp_path, wacz=False)
+    (d / "collections" / STAMP / WACZ).symlink_to(outside)
+    (d / "status.json").symlink_to(outside)
+    respx.get(HC + "/fail").mock(return_value=httpx.Response(200))
+    f = Fakes()
+    st = seal(d, CFG, **f.kw())
+    assert st["state"] == "failed" and "symlink" in st["error"] and f.ots_calls == [] and f.keys == []
+    assert outside.read_bytes() == b"secret" and not (d / "status.json").is_symlink()
 
 
 def test_seal_cli_exit_code(tmp_path, monkeypatch):
@@ -160,21 +319,49 @@ def test_seal_unconfigured_is_partial(tmp_path):
     assert st["state"] == "partial" and st["error"] is None
     assert st["r2"]["ok"] is False and st["r2"]["error"] == "not configured" and f.keys == []
     assert all(x["crawled"] and x["wayback"]["status"] == "skipped" for x in st["pages"])
-    assert st["wacz"]["ots_state"] == "pending"
+    assert st["wacz"]["ots_state"] == "pending" and st["wacz"]["ots_r2"] == "pending"
+    assert st["notify"] == {"apprise": "not needed", "heartbeat": "not configured"}
 
 
 def test_config_from_env():
-    c = SealConfig.from_env({"R2_ACCOUNT_ID": "a", "R2_ACCESS_KEY": "k", "R2_SECRET_KEY": "s", "WAYBACK_FORCE": "1"})
-    assert c.r2_bucket == "sitewatch-evidence" and c.wayback_force is True and c.r2_ready and not c.ia_ready
+    env = {"R2_ACCOUNT_ID": ACCT, "R2_ACCESS_KEY": "k", "R2_SECRET_KEY": "s", "WAYBACK_FORCE": "1", "SEAL_DEADLINE_S": "60"}
+    c = SealConfig.from_env(env)
+    assert c.r2_bucket == "sitewatch-evidence" and c.wayback_force is True and c.r2_problem is None
+    assert not c.ia_ready and c.seal_deadline_s == 60
+    bad = SealConfig.from_env({**env, "R2_ACCOUNT_ID": "acct.evil.example"})
+    assert bad.r2_problem.startswith("not configured") and SealConfig.from_env({}).seal_deadline_s == 10800
+
+
+def test_fail_url_keeps_query():
+    assert fail_url("https://hc.example.org/ping/abc?rid=1") == "https://hc.example.org/ping/abc/fail?rid=1"
+    assert fail_url(HC + "/") == HC + "/fail"
 
 
 def test_upgrade_stamps(tmp_path):
     old = make_run(tmp_path, pages=False)
     f = Fakes()
     seal(old, SealConfig.from_env({}), **f.kw())
-    f2 = Fakes(upgrade_out="Success! Timestamp complete")
-    assert upgrade_stamps(tmp_path, ots=f2.ots, upload=f2.upload) == 1
-    assert f2.ots_calls == [["upgrade", str(old / f"collections/{STAMP}/{STAMP}.wacz.ots")]]
-    assert f2.keys == [f"runs/{STAMP}/{STAMP}.wacz.ots", f"runs/{STAMP}/status.json"]
-    assert json.loads((old / "status.json").read_text())["wacz"]["ots_state"] == "complete"
-    assert upgrade_stamps(tmp_path, ots=f2.ots, upload=f2.upload) == 0
+    f2 = Fakes(upgrade_out="Success! Timestamp complete", r2=FakeR2(fail_on=".complete"))
+    assert upgrade_stamps(tmp_path, ots=f2.ots, r2=f2.r2) == 1
+    assert f2.ots_calls == [["upgrade", str(old / f"collections/{STAMP}/{WACZ}.ots")]]
+    w = json.loads((old / "status.json").read_text())["wacz"]
+    assert (w["ots_state"], w["ots_r2"]) == ("complete", "pending")  # upload failed, retried next run
+
+    f2.r2.fail_on = None
+    assert upgrade_stamps(tmp_path, ots=f2.ots, r2=f2.r2) == 0 and len(f2.ots_calls) == 1
+    assert f2.keys[0] == P + "status.json" and f2.keys[1] == P + f"{WACZ}.ots.complete"
+    assert f2.keys[2].startswith(P + "status-")  # bucket lock: later snapshots get new keys
+    assert json.loads((old / "status.json").read_text())["wacz"]["ots_r2"] == "uploaded"
+    assert upgrade_stamps(tmp_path, ots=f2.ots, r2=f2.r2) == 0 and len(f2.keys) == 3
+
+
+def test_upgrade_stamps_rejects_unsafe_names_and_budget(tmp_path):
+    old = make_run(tmp_path, pages=False)
+    seal(old, SealConfig.from_env({}), **Fakes().kw())
+    st = json.loads((old / "status.json").read_text())
+    st["wacz"]["ots"] = "../../x.ots"
+    (old / "status.json").write_text(json.dumps(st))
+    f = Fakes(upgrade_out="Success! Timestamp complete")
+    assert upgrade_stamps(tmp_path, ots=f.ots) == 0 and f.ots_calls == []
+    t = iter([0, 1000])
+    assert upgrade_stamps(tmp_path, ots=f.ots, budget_s=10, clock=lambda: next(t)) == 0 and f.ots_calls == []

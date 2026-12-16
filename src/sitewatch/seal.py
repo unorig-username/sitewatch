@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -8,15 +9,30 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from sitewatch import notify, wayback
 
-Uploader = Callable[[Path, str], None]
 OtsRunner = Callable[[list[str]], tuple[int, str]]
 Alert = Callable[[str, str, str], None]
 SUBMIT_GAP_S = 15
+PAGES_CAP = 50 * 1024 * 1024
+
+
+class R2(Protocol):
+    def head(self, key: str) -> dict | None: ...  # {"size": int, "sha256": str | None} or None
+    def put(self, path: Path, key: str, sha256: str) -> None: ...
+
+
+class Conflict(Exception):
+    pass
+
+
+class UnsafePath(Exception):
+    pass
 
 
 @dataclass(frozen=True)
@@ -30,10 +46,12 @@ class SealConfig:
     hc_ping_url: str | None = None
     apprise_url: str | None = None
     wayback_force: bool = False
+    seal_deadline_s: int = 10800
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> SealConfig:
         g = lambda k: env.get(k) or None
+        deadline = g("SEAL_DEADLINE_S") or ""
         return cls(
             ia_access=g("IA_ACCESS"),
             ia_secret=g("IA_SECRET"),
@@ -44,6 +62,7 @@ class SealConfig:
             hc_ping_url=g("HC_PING_URL"),
             apprise_url=g("APPRISE_URL"),
             wayback_force=env.get("WAYBACK_FORCE") == "1",
+            seal_deadline_s=int(deadline) if deadline.isdigit() else 10800,
         )
 
     @property
@@ -51,8 +70,12 @@ class SealConfig:
         return bool(self.ia_access and self.ia_secret)
 
     @property
-    def r2_ready(self) -> bool:
-        return bool(self.r2_account_id and self.r2_access_key and self.r2_secret_key)
+    def r2_problem(self) -> str | None:
+        if not (self.r2_account_id and self.r2_access_key and self.r2_secret_key):
+            return "not configured"
+        if not re.fullmatch(r"[0-9a-f]{32}", self.r2_account_id):
+            return "not configured: R2_ACCOUNT_ID must be 32 hex chars"
+        return None
 
 
 def run_ots(args: list[str]) -> tuple[int, str]:
@@ -63,69 +86,173 @@ def run_ots(args: list[str]) -> tuple[int, str]:
     return p.returncode, p.stdout + p.stderr
 
 
-def r2_uploader(cfg: SealConfig) -> Uploader:
-    import boto3
+class BotoR2:
+    def __init__(self, cfg: SealConfig):
+        import boto3
 
-    s3 = boto3.client(
-        "s3",
-        endpoint_url=f"https://{cfg.r2_account_id}.r2.cloudflarestorage.com",
-        region_name="auto",
-        aws_access_key_id=cfg.r2_access_key,
-        aws_secret_access_key=cfg.r2_secret_key,
-    )
-    return lambda path, key: s3.upload_file(str(path), cfg.r2_bucket, key)
+        self.bucket = cfg.r2_bucket
+        self.s3 = boto3.client(
+            "s3",
+            endpoint_url=f"https://{cfg.r2_account_id}.r2.cloudflarestorage.com",
+            region_name="auto",
+            aws_access_key_id=cfg.r2_access_key,
+            aws_secret_access_key=cfg.r2_secret_key,
+        )
+
+    def head(self, key: str) -> dict | None:
+        from botocore.exceptions import ClientError
+
+        try:
+            h = self.s3.head_object(Bucket=self.bucket, Key=key)
+        except ClientError as e:
+            if e.response.get("Error", {}).get("Code") in ("404", "NoSuchKey", "NotFound"):
+                return None
+            raise
+        return {"size": h["ContentLength"], "sha256": h.get("Metadata", {}).get("sha256")}
+
+    def put(self, path: Path, key: str, sha256: str) -> None:
+        self.s3.upload_file(str(path), self.bucket, key, ExtraArgs={"Metadata": {"sha256": sha256}})
+
+
+def _now(compact: bool = False) -> str:
+    t = datetime.now(UTC)
+    return t.strftime("%Y%m%dT%H%M%SZ") if compact else t.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _sha(p: Path) -> str:
+    with p.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
+
+
+def _err(e: BaseException, acct: str | None = None) -> str:
+    s = re.sub(r"[\w.-]*\.r2\.cloudflarestorage\.com", "<r2>", f"{type(e).__name__}: {e}")
+    if acct:
+        s = s.replace(acct, "<r2>")
+    return wayback.clean(s)
+
+
+def _unlink_link(p: Path) -> None:
+    if p.is_symlink():
+        p.unlink()
+
+
+def _check(run_dir: Path, p: Path) -> None:
+    if p.is_symlink() or (p.exists() and not p.resolve().is_relative_to(run_dir.resolve())):
+        raise UnsafePath(f"refusing symlink or path outside run dir: {p.relative_to(run_dir)}")
+
+
+def _write(p: Path, text: str) -> None:
+    _unlink_link(p)
+    with p.open("w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def write_status(run_dir: Path, st: dict) -> None:
     tmp = run_dir / ".status.json.tmp"
-    tmp.write_text(json.dumps(st, indent=2))
-    os.replace(tmp, run_dir / "status.json")
+    _write(tmp, json.dumps(st, indent=2))
+    os.replace(tmp, run_dir / "status.json")  # rename replaces a symlink itself, never its target
 
 
-def _err(e: Exception) -> str:
-    return f"{type(e).__name__}: {e}"
+def _put(r2: R2, path: Path, key: str) -> str:
+    """Upload once: the bucket lock forbids overwrites, so an equal object counts as done."""
+    sha, size = _sha(path), path.stat().st_size
+    h = r2.head(key)
+    if h is not None:
+        if h.get("size") == size and h.get("sha256") == sha:
+            return "exists"
+        raise Conflict(f"{key} already in R2 with different content")
+    r2.put(path, key, sha)
+    return "uploaded"
 
 
-def upgrade_stamps(runs_dir: Path, *, ots: OtsRunner = run_ots, upload: Uploader | None = None) -> int:
-    n = 0
+def _put_snapshot(r2: R2, status: Path, prefix: str) -> str:
+    try:
+        return _put(r2, status, prefix + "status.json")
+    except Conflict:
+        return _put(r2, status, prefix + f"status-{_now(compact=True)}.json")
+
+
+def redact(url: str) -> str:
+    p = urlsplit(url)
+    return urlunsplit(p._replace(netloc="***@" + p.netloc.rsplit("@", 1)[1])) if "@" in p.netloc else url
+
+
+def upgrade_stamps(
+    runs_dir: Path,
+    *,
+    ots: OtsRunner = run_ots,
+    r2: R2 | None = None,
+    budget_s: float = 600,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    deadline, n = clock() + budget_s, 0
     for sp in sorted(runs_dir.glob("*/status.json")):
+        if clock() >= deadline:
+            print("sitewatch: upgrade_stamps out of time, rest waits for the next run", file=sys.stderr)
+            break
+        d = sp.parent
         try:
+            if sp.is_symlink():
+                continue
             st = json.loads(sp.read_text())
-        except (OSError, ValueError):
-            continue
-        w = st.get("wacz") or {}
-        if w.get("ots_state") != "pending" or not w.get("ots"):
-            continue
-        ots_f = sp.parent / Path(w["path"]).parent / w["ots"]
-        _, out = ots(["upgrade", str(ots_f)])
-        if "Timestamp complete" not in out:
-            continue
-        w["ots_state"] = "complete"
-        write_status(sp.parent, st)
-        n += 1
-        if upload:
-            prefix = f"runs/{sp.parent.name}/"
-            try:
-                upload(ots_f, prefix + ots_f.name)
-                upload(sp, prefix + "status.json")
-            except Exception as e:  # noqa: BLE001
-                print(f"sitewatch: re-upload of upgraded stamp failed: {_err(e)}", file=sys.stderr)
+            w = st.get("wacz") or {}
+            name, path = w.get("ots"), w.get("path")
+            if not isinstance(name, str) or not isinstance(path, str) or Path(name).name != name:
+                continue
+            state = w.get("ots_state")
+            if not (state == "pending" or (state == "complete" and w.get("ots_r2") != "uploaded")):
+                continue
+            ots_f = d / Path(path).parent / name
+            if ots_f.is_symlink() or not ots_f.is_file() or not ots_f.resolve().is_relative_to(d.resolve()):
+                continue
+            if state == "pending":
+                _, out = ots(["upgrade", str(ots_f)])
+                if "Timestamp complete" not in out:
+                    continue
+                w["ots_state"], w["ots_r2"] = "complete", "pending"
+                n += 1
+            if r2:
+                prefix = f"runs/{d.name}/"
+                try:
+                    _put(r2, ots_f, prefix + name + ".complete")
+                    w["ots_r2"] = "uploaded"
+                except Exception as e:  # noqa: BLE001
+                    print(f"sitewatch: upload of upgraded proof failed: {_err(e)}", file=sys.stderr)
+            write_status(d, st)
+            if r2:
+                _put_snapshot(r2, sp, f"runs/{d.name}/")
+        except Exception as e:  # noqa: BLE001, one bad old run must not stop the others
+            print(f"sitewatch: upgrade of {d.name} failed: {_err(e)}", file=sys.stderr)
     return n
 
 
 def _crawled_urls(pages_jsonl: Path) -> set[str]:
+    with pages_jsonl.open("rb") as fh:
+        data = fh.read(PAGES_CAP)
     seen = set()
-    for line in pages_jsonl.read_text().splitlines():
+    for line in data.splitlines():
         try:
             seen.add(str(json.loads(line).get("url", "")).rstrip("/"))
-        except (ValueError, AttributeError):
+        except Exception:  # noqa: BLE001, S112
             continue
     return seen
 
 
-def _seal(run_dir: Path, cfg: SealConfig, st: dict, upload: Uploader | None, ots: OtsRunner, sleep) -> None:
+def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunner, sleep, clock) -> None:
     stamp = run_dir.name
-    st["on_demand"] = bool(json.loads((run_dir / "manifest.json").read_text()).get("on_demand"))
+    coll = run_dir / "collections" / stamp
+    wacz = coll / f"{stamp}.wacz"
+    sha_f, ots_f = coll / f"{wacz.name}.sha256", coll / f"{wacz.name}.ots"
+    pj = coll / "pages" / "pages.jsonl"
+    manifest_f = run_dir / "manifest.json"
+    for p in (wacz, sha_f, ots_f, pj, manifest_f, run_dir / "status.json", run_dir / "urls.txt", run_dir / "crawl.exit"):
+        _check(run_dir, p)
+    save = lambda: write_status(run_dir, st)
+
+    manifest = json.loads(manifest_f.read_text())
+    st["on_demand"] = bool(manifest.get("on_demand"))
     if (run_dir / "EMPTY").exists():
         st["state"] = "empty"
         return
@@ -133,19 +260,23 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, upload: Uploader | None, ots
         st["crawl_exit"] = int((run_dir / "crawl.exit").read_text().strip())
     except (OSError, ValueError):
         st["crawl_exit"] = None
-    coll = run_dir / "collections" / stamp
-    wacz = coll / f"{stamp}.wacz"
     rel = str(wacz.relative_to(run_dir))
     if not wacz.is_file():
         raise FileNotFoundError(f"WACZ not found at {rel} (crawl exit {st['crawl_exit']})")
 
-    with wacz.open("rb") as fh:
-        sha = hashlib.file_digest(fh, "sha256").hexdigest()
-    sha_f = coll / f"{wacz.name}.sha256"
-    sha_f.write_text(f"{sha}  {wacz.name}\n")
-    ots_f = coll / f"{wacz.name}.ots"
-    # shortcut: an existing .ots (seal retried on the same WACZ) is kept, not re-verified
-    rc, out = (0, "") if ots_f.is_file() else ots(["stamp", str(wacz)])
+    # hash, then keep the existing proof only if it was made for exactly this hash
+    sha = _sha(wacz)
+    old = sha_f.read_text().split()[0] if sha_f.is_file() and sha_f.read_text().strip() else None
+    restamped = old is not None and old != sha
+    if old != sha or not ots_f.is_file():
+        tag = f".superseded-{_now(compact=True)}"
+        for f in (sha_f, ots_f):
+            if f.is_file():
+                f.rename(f.with_name(f.name + tag))
+        rc, out = ots(["stamp", str(wacz)])
+    else:
+        rc, out = 0, ""
+    _write(sha_f, f"{sha}  {wacz.name}\n")
     ots_ok = rc == 0 and ots_f.is_file()
     st["wacz"] = {
         "path": rel,
@@ -153,41 +284,77 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, upload: Uploader | None, ots
         "sha256": sha,
         "ots": ots_f.name if ots_ok else None,
         "ots_state": "pending" if ots_ok else "error",
+        "ots_r2": "pending",
+        "restamped": restamped,
     }
     if not ots_ok:
-        st["wacz"]["ots_error"] = out.strip()[-500:]
-    now = datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
-    with (run_dir.parent / "hashes.log").open("a") as fh:
-        fh.write(f"{sha}  {stamp}/{wacz.name}  {now}\n")
+        st["wacz"]["ots_error"] = wayback.clean(out.strip()[-500:])
 
-    st["r2"] = {"prefix": f"runs/{stamp}/", "ok": False, "error": "not configured"}
-    if upload:
-        try:
-            for f in (wacz, sha_f, ots_f if ots_ok else None, run_dir / "manifest.json"):
-                if f:
-                    upload(f, st["r2"]["prefix"] + f.name)
-            st["r2"].update(ok=True, error=None)
-        except Exception as e:  # noqa: BLE001
-            st["r2"]["error"] = _err(e)
+    log = run_dir.parent / "hashes.log"
+    entry = f"{sha}  {stamp}/{wacz.name}"
+    lines = log.read_text().splitlines() if log.is_file() else []
+    st["wacz_changed"] = any(f"  {stamp}/{wacz.name}  " in ln and not ln.startswith(entry + "  ") for ln in lines)
+    if not any(ln.startswith(entry + "  ") for ln in lines):
+        with log.open("a") as fh:
+            fh.write(f"{entry}  {_now()}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
 
-    pj = coll / "pages" / "pages.jsonl"
+    # R2: each file on its own, never overwrite
+    prefix = f"runs/{stamp}/"
+    st["r2"] = {"prefix": prefix, "ok": False, "error": cfg.r2_problem, "files": {}}
+    if r2:
+        red = dict(manifest, targets=[dict(t, url=redact(t.get("url", ""))) for t in manifest.get("targets", [])])
+        red_f = run_dir / ".manifest.r2.json"
+        _write(red_f, json.dumps(red, indent=2))
+        files = [(wacz, wacz.name), (sha_f, sha_f.name), (ots_f, ots_f.name) if ots_ok else None, (red_f, "manifest.json")]
+        for path, name in filter(None, files):
+            try:
+                st["r2"]["files"][name] = _put(r2, path, prefix + name)
+            except Exception as e:  # noqa: BLE001
+                st["r2"]["files"][name] = "error"
+                st["r2"]["error"] = st["r2"]["error"] or _err(e, cfg.r2_account_id)
+        st["r2"]["ok"] = len(st["r2"]["files"]) == len(list(filter(None, files))) and all(
+            v in ("uploaded", "exists") for v in st["r2"]["files"].values()
+        )
+        if ots_ok and st["r2"]["files"].get(ots_f.name) in ("uploaded", "exists"):
+            st["wacz"]["ots_r2"] = "uploaded"
+    save()
+
+    # Wayback, inside an overall time budget
     seen = _crawled_urls(pj) if pj.is_file() else None
-    for i, u in enumerate((run_dir / "urls.txt").read_text().split()):
-        if not cfg.ia_ready:
-            wb = {"status": "skipped", "url": None, "message": "not configured"}
+    run_ts = "".join(c for c in stamp if c.isdigit())[:14]
+    deadline = clock() + cfg.seal_deadline_s
+    submitted = 0
+    for u in (run_dir / "urls.txt").read_text().split():
+        wb = {"status": "skipped", "url": None, "message": "not configured", "existing": False}
+        if "@" in urlsplit(u).netloc:
+            wb["message"] = "credentials in URL"
+        elif not cfg.ia_ready:
+            pass
+        elif clock() >= deadline:
+            wb["message"] = "time budget"
         else:
-            if i:
+            if submitted:
                 sleep(SUBMIT_GAP_S)
+            submitted += 1
             try:
                 job = wayback.submit(u, cfg.ia_access, cfg.ia_secret, cfg.wayback_force)
-                r = wayback.poll(job, access=cfg.ia_access, secret=cfg.ia_secret, sleep=sleep)
-                wb = {k: r[k] for k in ("status", "url", "message")}
+                left = max(1.0, min(600.0, deadline - clock()))
+                r = wayback.poll(job, left, access=cfg.ia_access, secret=cfg.ia_secret, sleep=sleep, clock=clock)
+                old_capture = r["status"] == "success" and bool(r["timestamp"]) and r["timestamp"] < run_ts
+                wb = {"status": r["status"], "url": r["url"], "message": r["message"], "existing": old_capture}
+            except wayback.Existing as e:
+                url = wayback.archive_url(e.timestamp, u) or wayback.available(u)
+                wb = {"status": "success", "url": url, "message": e.message or None, "existing": True}
             except (wayback.WaybackError, httpx.HTTPError) as e:
-                wb = {"status": "error", "url": None, "message": str(e) or type(e).__name__}
+                wb = {"status": "error", "url": None, "message": wayback.clean(str(e) or type(e).__name__)}
+                wb["existing"] = False
         crawled = seen is None or u.rstrip("/") in seen
-        st["pages"].append({"url": u, "crawled": crawled, "wayback": wb})
+        st["pages"].append({"url": redact(u), "crawled": crawled, "wayback": wb})
+        save()
 
-    good = st["r2"]["ok"] and ots_ok and st["crawl_exit"] == 0
+    good = st["r2"]["ok"] and ots_ok and st["crawl_exit"] == 0 and not st["wacz_changed"]
     good = good and all(p["crawled"] and p["wayback"]["status"] == "success" for p in st["pages"])
     st["state"] = "ok" if good else "partial"
 
@@ -196,41 +363,52 @@ def seal(
     run_dir: Path,
     cfg: SealConfig,
     *,
-    upload: Uploader | None = None,
+    r2: R2 | None = None,
     ots: OtsRunner = run_ots,
     alert: Alert = notify.apprise,
     sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict:
-    upload = (upload or r2_uploader(cfg)) if cfg.r2_ready else None
+    r2 = None if cfg.r2_problem else (r2 or BotoR2(cfg))
     try:
-        upgrade_stamps(run_dir.parent, ots=ots, upload=upload)
+        upgrade_stamps(run_dir.parent, ots=ots, r2=r2, clock=clock)
     except Exception as e:  # noqa: BLE001, never let old stamps block sealing this run
-        print(f"sitewatch: upgrade_stamps failed: {_err(e)}", file=sys.stderr)
+        print(f"sitewatch: upgrade_stamps failed: {_err(e, cfg.r2_account_id)}", file=sys.stderr)
 
-    st = {"stamp": run_dir.name, "state": "failed", "on_demand": False, "crawl_exit": None,
-          "wacz": None, "r2": None, "pages": [], "error": None}  # fmt: skip
+    st = {"stamp": run_dir.name, "state": "sealing", "on_demand": False, "crawl_exit": None,
+          "wacz": None, "r2": None, "pages": [], "error": None, "notify": {}}  # fmt: skip
     try:
-        _seal(run_dir, cfg, st, upload, ots, sleep)
+        _seal(run_dir, cfg, st, r2, ots, sleep, clock)
     except Exception as e:  # noqa: BLE001
-        st["state"], st["error"] = "failed", _err(e)
+        st["state"], st["error"] = "failed", _err(e, cfg.r2_account_id)
     write_status(run_dir, st)
-    if upload and st["r2"] and st["r2"]["ok"]:
+    if r2 and st["r2"] and st["r2"]["ok"]:
         try:
-            upload(run_dir / "status.json", st["r2"]["prefix"] + "status.json")
+            st["r2"]["files"]["status"] = _put_snapshot(r2, run_dir / "status.json", st["r2"]["prefix"])
         except Exception as e:  # noqa: BLE001
-            st["r2"].update(ok=False, error=f"status.json: {_err(e)}")
+            st["r2"].update(ok=False, error=f"status.json: {_err(e, cfg.r2_account_id)}")
+            st["r2"]["files"]["status"] = "error"
             st["state"] = "partial"
-            write_status(run_dir, st)
 
     failed = st["state"] == "failed"
-    if failed and cfg.apprise_url:
+    nt = st["notify"]
+    if not failed:
+        nt["apprise"] = "not needed"
+    elif not cfg.apprise_url:
+        nt["apprise"] = "not configured"
+    else:
         try:
             alert(cfg.apprise_url, f"sitewatch seal failed: {st['stamp']}", st["error"])
+            nt["apprise"] = "sent"
         except Exception as e:  # noqa: BLE001
-            print(f"sitewatch: apprise failed: {type(e).__name__}", file=sys.stderr)
-    if cfg.hc_ping_url:
+            nt["apprise"] = f"error: {type(e).__name__}"
+    if not cfg.hc_ping_url:
+        nt["heartbeat"] = "not configured"
+    else:
         try:
             notify.heartbeat(cfg.hc_ping_url, not failed)
-        except Exception as e:  # noqa: BLE001, the ping URL is a secret, so only the error type is printed
-            print(f"sitewatch: heartbeat failed: {type(e).__name__}", file=sys.stderr)
+            nt["heartbeat"] = "fail sent" if failed else "ok sent"
+        except Exception as e:  # noqa: BLE001, the ping URL is a secret, so only the error type is kept
+            nt["heartbeat"] = f"error: {type(e).__name__}"
+    write_status(run_dir, st)
     return st

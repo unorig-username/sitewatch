@@ -63,3 +63,42 @@ def test_poll_times_out_as_pending():
     t = iter(range(0, 10_000, 100))
     got = wayback.poll("j", timeout_s=300, access="ak", secret="sk", sleep=lambda s: None, clock=lambda: next(t))
     assert got["status"] == "pending" and got["url"] is None
+
+
+@respx.mock
+def test_poll_retries_status_on_429_and_network_errors():
+    respx.get(f"{SAVE}/status/j").mock(
+        side_effect=[
+            httpx.Response(429),
+            httpx.ConnectError("boom"),
+            httpx.Response(200, json={"status": "success", "timestamp": "2026", "original_url": "https://example.com/a"}),
+        ]
+    )
+    slept = []
+    got = wayback.poll("j", access="ak", secret="sk", sleep=slept.append)
+    assert got["status"] == "success" and got["url"] is None and got["timestamp"] is None  # bad timestamp
+    assert len(slept) == 2
+
+
+@respx.mock
+def test_poll_gives_up_after_three_retries():
+    respx.get(f"{SAVE}/status/j").mock(return_value=httpx.Response(429))
+    with pytest.raises(wayback.WaybackError, match="429"):
+        wayback.poll("j", access="ak", secret="sk", sleep=lambda s: None)
+
+
+@respx.mock
+def test_job_id_validated():
+    respx.post(SAVE).mock(return_value=httpx.Response(200, json={"job_id": "../x?y"}))
+    with pytest.raises(wayback.WaybackError, match="invalid job_id"):
+        wayback.submit("https://example.com/a", "ak", "sk", force=False)
+    with pytest.raises(wayback.WaybackError, match="invalid job_id"):
+        wayback.poll("a/b", access="ak", secret="sk")
+
+
+@respx.mock
+def test_submit_existing_with_timestamp():
+    respx.post(SAVE).mock(return_value=httpx.Response(200, json={"timestamp": "20251231000000", "message": "x\ny"}))
+    with pytest.raises(wayback.Existing) as e:
+        wayback.submit("https://example.com/a", "ak", "sk", force=False)
+    assert e.value.timestamp == "20251231000000" and e.value.message == "x y"
