@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import ipaddress
 import socket
 from datetime import UTC, datetime
 from urllib.parse import urlencode
@@ -12,6 +13,7 @@ from starlette.testclient import TestClient
 from sitewatch.jobs import (
     JobBusy,
     _set_env,
+    check_hosts,
     create_archive_job,
     job_status,
     validate_urls,
@@ -247,7 +249,7 @@ def test_archive_dev_mode(tmp_path):
     b = FakeBatch()
     s = Settings(runs_dir=tmp_path)
     c = TestClient(create_app(s, batch=b, resolve=resolver, clock=Clock()), base_url="http://localhost",
-                   follow_redirects=False)
+                   follow_redirects=False, client=("127.0.0.1", 50000))
     h = {"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"}
     r = c.post("/archive", data={"urls": "http://example.com/", "token": form_token("dev", T0, s.form_secret)},
                headers=h)
@@ -259,7 +261,7 @@ def test_archive_dev_mode(tmp_path):
 @pytest.mark.parametrize("url", [
     "https://example.com/$(CD_API_KEY)", "https://169.254.169.254\\x.example.com/", "https://faß.de/",
     "https://exa\tmple.com/", "https://example.com/\x7f", "https://example.com/\x01", "https://example.com/a\\b",
-    "https://exa_mple.com/", "https://[not-ip]/",
+    "https://exa_mple.com/", "https://[not-ip]/", "https://[2606:4700::1%25eth0]/", "https://[fe80::1%eth0]/",
 ])
 def test_validate_rejects_dangerous_urls(url):
     with pytest.raises(ValueError):
@@ -293,7 +295,7 @@ def test_archive_single_host_needs_localhost(tmp_path):
     assert 'name="urls"' not in c.get("/").text
     for base in ("http://127.0.0.1", "http://[::1]:8000"):
         c = TestClient(create_app(s, batch=FakeBatch(), resolve=resolver, clock=Clock()), base_url=base,
-                       follow_redirects=False)
+                       follow_redirects=False, client=("::1", 50000))
         r = c.post("/archive", data={"token": form_token("dev", T0, s.form_secret)},
                    headers={**h, "Origin": base})
         assert r.status_code == 303, base
@@ -344,3 +346,48 @@ def test_archive_no_cluster_config_is_502(tmp_path, monkeypatch):
                    follow_redirects=False)
     r = post(c)
     assert r.status_code == 502 and "Traceback" not in r.text
+
+
+@pytest.mark.parametrize("client", [("203.0.113.9", 50000), ("testclient", 50000), ("::ffff:198.51.100.1", 1)])
+def test_single_host_spoofed_localhost_refused(tmp_path, client):
+    b = FakeBatch()
+    s = Settings(runs_dir=tmp_path)
+    c = TestClient(create_app(s, batch=b, resolve=resolver, clock=Clock()), base_url="http://localhost",
+                   follow_redirects=False, client=client)
+    assert 'name="urls"' not in c.get("/").text
+    r = c.post("/archive", data={"token": form_token("dev", T0, s.form_secret)},
+               headers={"Sec-Fetch-Site": "same-origin", "Origin": "http://localhost"})
+    assert r.status_code == 403 and b.created == []
+
+
+def test_archive_unexpected_k8s_error_is_502(tmp_path):
+    from urllib3.exceptions import MaxRetryError
+    c, b, _ = setup(tmp_path)
+    def boom(ns, body):
+        raise MaxRetryError(None, "/apis/batch/v1", "internal-host")
+    b.create_namespaced_job = boom
+    r = post(c)
+    assert r.status_code == 502 and "internal-host" not in r.text
+    b.create_namespaced_job = lambda ns, body: 1 / 0
+    assert post(c).status_code == 502
+
+
+@pytest.mark.parametrize("ip", [
+    "64:ff9b::a00:1", "64:ff9b::a9fe:a9fe", "64:ff9b:1::a00:1", "2002:a00:1::1", "2002:a9fe:a9fe::1",
+    "2001:0:4136:e378:8000:63bf:f5ff:fffe",
+])
+def test_embedded_ipv4_rejected(ip):
+    with pytest.raises(ValueError):
+        check_hosts([f"https://[{ip}]/"])
+
+
+def test_transition_prefixes_rejected_even_with_public_ipv4():
+    for ip in ("64:ff9b::5db8:d70e", "2002:5db8:d70e::1", "2001:0:4136:e378:8000:63bf:9447:28f1"):
+        with pytest.raises(ValueError):
+            check_hosts([f"https://[{ip}]/"])
+
+
+def test_transition_check_without_stdlib_flags():
+    from sitewatch.jobs import TRANSITION
+    assert all(any(ipaddress.ip_address(ip) in n for n in TRANSITION)
+               for ip in ("64:ff9b::a00:1", "64:ff9b:1::a00:1", "2002:a00:1::1", "2001:0:4136:e378::1"))

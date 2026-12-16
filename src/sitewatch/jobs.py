@@ -13,6 +13,8 @@ MAX_URLS = 50
 MAX_URL_LEN = 2048
 BLOCKED_SUFFIXES = (".svc", ".cluster.local", ".internal", ".local")
 CGNAT = ipaddress.ip_network("100.64.0.0/10")
+# IPv6 ranges that carry an IPv4 address (NAT64, 6to4, Teredo): refused whole, whatever they embed.
+TRANSITION = tuple(ipaddress.ip_network(n) for n in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32"))
 # ASCII only: browsers, getaddrinfo and IDNA codecs disagree on anything else (backslash, ß, ...).
 HOSTNAME = re.compile(r"[A-Za-z0-9.-]+")
 # `$` would let Kubernetes expand $(VAR) from the container env; `,` splits ARCHIVE_URLS.
@@ -45,6 +47,8 @@ def validate_urls(urls: list[str], https_only: bool = False) -> list[str]:
 
 def _valid_host(netloc: str, host: str) -> bool:
     if netloc.startswith("["):
+        if "%" in host:  # IPv6 zone id
+            return False
         try:
             return ipaddress.ip_address(host).version == 6
         except ValueError:
@@ -55,6 +59,8 @@ def _valid_host(netloc: str, host: str) -> bool:
 def _bad_ip(a: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     if a.version == 6 and a.ipv4_mapped:
         a = a.ipv4_mapped
+    if a.version == 6 and any(a in n for n in TRANSITION):
+        return True
     return (a.is_private or a.is_loopback or a.is_link_local or a.is_multicast or a.is_reserved
             or a.is_unspecified or a in CGNAT)
 

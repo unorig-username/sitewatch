@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 import re
@@ -261,8 +262,15 @@ def create_app(
         email = getattr(request.state, "access_email", None)
         if email or settings.require_access_jwt:
             return email
-        # Without Access only a single-host dev server reached as localhost may start jobs.
-        return "dev" if settings.single_host and request.url.hostname in DEV_HOSTS else None
+        # Without Access only a single-host dev server, reached as localhost from loopback, may start jobs.
+        return "dev" if settings.single_host and request.url.hostname in DEV_HOSTS and loopback_peer(request) else None
+
+    def loopback_peer(request: Request) -> bool:
+        try:
+            a = ipaddress.ip_address(request.client.host if request.client else "")
+        except ValueError:
+            return False
+        return (a.ipv4_mapped or a).is_loopback if a.version == 6 else a.is_loopback
 
     k8s_batch = [batch]
     guard = {"lock": threading.Lock(), "last": None, "by_email": {}}
@@ -288,7 +296,6 @@ def create_app(
         except ValueError as e:
             return PlainTextResponse(str(e), status_code=400)
         from kubernetes.client.exceptions import ApiException
-        from kubernetes.config import ConfigException
 
         with guard["lock"]:
             now = clock()
@@ -303,7 +310,7 @@ def create_app(
                     return PlainTextResponse("an archive job with this name already exists", status_code=409)
                 log.warning("creating archive job failed: Kubernetes API status %s", e.status)
                 return PlainTextResponse("could not start the archive job", status_code=502)
-            except (ConfigException, LookupError, OSError) as e:
+            except Exception as e:  # noqa: BLE001  any client failure (config, urllib3 retries) is a plain 502
                 log.warning("creating archive job failed: %s", type(e).__name__)
                 return PlainTextResponse("could not start the archive job", status_code=502)
             guard["last"] = guard["by_email"][email] = now
