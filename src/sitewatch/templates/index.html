@@ -2,9 +2,11 @@
 {% block title %}sitewatch runs{% endblock %}
 {% block body %}
 <h1>sitewatch</h1>
+{% if started %}<p class="card">Started archive job <code>{{ started }}</code>.</p>{% endif %}
 <form class="card" method="post" action="{{ base }}/archive">
   <label for="urls"><strong>Archive now</strong> <span class="mut">(optional: one URL per line; empty archives the usual set)</span></label>
   <textarea id="urls" name="urls" placeholder="https://example.com/"></textarea>
+  <input type="hidden" name="token" value="{{ token }}">
   <button type="submit">Archive now</button>
 </form>
 <table>

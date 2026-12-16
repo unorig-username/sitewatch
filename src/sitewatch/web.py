@@ -1,18 +1,32 @@
+import hashlib
+import hmac
 import os
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
+import secrets
+import socket
+import threading
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+import jwt
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
-from starlette.responses import FileResponse, PlainTextResponse, Response
+from starlette.responses import (
+    FileResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+)
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
-from sitewatch import runs
+from sitewatch import access, jobs, runs
 
 HERE = Path(__file__).parent
 PAGE_SIZE = 200
@@ -48,6 +62,10 @@ HOST_RULES = {
 
 
 LOCAL = {"localhost", "127.0.0.1"}
+JOB_NAME = re.compile(r"archive-manual-[0-9]{14}")
+MAX_FORM_BYTES = 256 * 1024
+MANUAL_JOB_INTERVAL = 120
+FORM = "application/x-www-form-urlencoded"
 
 
 def _host(url: str) -> str:
@@ -59,8 +77,20 @@ class Settings:
     runs_dir: Path
     public_base_url: str = ""
     replay_base_url: str = ""
+    require_access_jwt: bool = False
+    cf_access_team_domain: str = ""
+    cf_access_aud: str = ""
+    form_secret: str = field(default="", repr=False)
 
     def __post_init__(self):
+        if self.require_access_jwt:
+            if not (self.cf_access_team_domain and self.cf_access_aud and self.form_secret):
+                raise ValueError("REQUIRE_ACCESS_JWT needs CF_ACCESS_TEAM_DOMAIN, CF_ACCESS_AUD and FORM_SECRET")
+            if not re.fullmatch(r"[a-z0-9.-]+", self.cf_access_team_domain):
+                raise ValueError("CF_ACCESS_TEAM_DOMAIN must be a bare host name")
+        if not self.form_secret:
+            # Tokens then only last for this process; set FORM_SECRET for multiple replicas.
+            object.__setattr__(self, "form_secret", secrets.token_hex(32))
         for name in ("public_base_url", "replay_base_url"):
             u = urlsplit(getattr(self, name))
             if getattr(self, name) and not (u.scheme and u.hostname):
@@ -87,7 +117,21 @@ class Settings:
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> Settings:
         g = lambda k: (env.get(k) or "").rstrip("/")
-        return cls(Path(env.get("RUNS_DIR") or "/work/runs"), g("PUBLIC_BASE_URL"), g("REPLAY_BASE_URL"))
+        return cls(
+            Path(env.get("RUNS_DIR") or "/work/runs"), g("PUBLIC_BASE_URL"), g("REPLAY_BASE_URL"),
+            require_access_jwt=env.get("REQUIRE_ACCESS_JWT") == "1",
+            cf_access_team_domain=g("CF_ACCESS_TEAM_DOMAIN").lower(), cf_access_aud=g("CF_ACCESS_AUD"),
+            form_secret=env.get("FORM_SECRET") or "",
+        )
+
+    @property
+    def app_origin(self) -> str:
+        u = urlsplit(self.public_base_url)
+        return f"{u.scheme}://{u.netloc}".lower()
+
+    def form_token(self, email: str, t: float, hours_ago: int = 0) -> str:
+        msg = f"{email}|{int(t // 3600) - hours_ago}".encode()
+        return hmac.new(self.form_secret.encode(), msg, hashlib.sha256).hexdigest()
 
 
 def _serve_run_file(root: Path, rel: str) -> Path | None:
@@ -111,8 +155,14 @@ def _serve_run_file(root: Path, rel: str) -> Path | None:
 class Gate:
     """Pure ASGI: host dispatch, security headers. Keeps Range responses streaming untouched."""
 
-    def __init__(self, app, settings: Settings):
+    def __init__(self, app, settings: Settings, jwks: access.JWKSource | None = None):
         self.app, self.s = app, settings
+        if settings.require_access_jwt and jwks is None:
+            jwks = access.jwks_client(settings.cf_access_team_domain)
+        self.jwks = jwks
+
+    async def deny(self, scope, receive, send, status: int, text: str):
+        await PlainTextResponse(text, status_code=status, headers=self.hdr("/", False, False))(scope, receive, send)
 
     def role(self, host: str) -> str | None:
         if self.s.single_host:
@@ -125,15 +175,23 @@ class Gate:
         host = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"host"), "")
         host = host.rsplit(":", 1)[0].lower() if not host.endswith("]") else host.lower()
         path = scope["path"]
+        # Probes reach the pod by IP, so health answers on any host and without Access.
+        if path == "/healthz" and scope["method"] in ("GET", "HEAD"):
+            return await PlainTextResponse("ok", headers=self.hdr("/", False, False))(scope, receive, send)
         if any(c in path for c in "\n\r\x00"):
-            return await PlainTextResponse("not found", status_code=404, headers=self.hdr("/", False))(
-                scope, receive, send
-            )
+            return await self.deny(scope, receive, send, 404, "not found")
         role = self.role(host)
         if role is None or not HOST_RULES[role](path):
-            return await PlainTextResponse("not found", status_code=404, headers=self.hdr(path, False))(
-                scope, receive, send
-            )
+            return await self.deny(scope, receive, send, 404, "not found")
+        if self.s.require_access_jwt:
+            token = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"cf-access-jwt-assertion"), "")
+            try:
+                email = await run_in_threadpool(
+                    access.verify_access_jwt, token, self.s.cf_access_team_domain, self.s.cf_access_aud, self.jwks
+                )
+            except jwt.InvalidTokenError:
+                return await self.deny(scope, receive, send, 403, "forbidden")
+            scope.setdefault("state", {})["access_email"] = email
 
         async def wrapped(msg):
             if msg["type"] == "http.response.start":
@@ -163,7 +221,14 @@ class Gate:
         return h
 
 
-def create_app(settings: Settings) -> Starlette:
+def create_app(
+    settings: Settings,
+    *,
+    jwks: access.JWKSource | None = None,
+    batch=None,
+    resolve: Callable = socket.getaddrinfo,
+    clock: Callable[[], float] = time.time,
+) -> Starlette:
     templates = Jinja2Templates(directory=HERE / "templates")  # autoescape on; no |safe anywhere
     base, replay_base = settings.public_base_url, settings.replay_base_url
 
@@ -182,7 +247,69 @@ def create_app(settings: Settings) -> Starlette:
         names = runs.stamps(settings.runs_dir, before)
         shown = [runs.read(settings.runs_dir / n) for n in names[:PAGE_SIZE]]
         more = shown[-1].stamp if len(names) > PAGE_SIZE else None
-        return page(request, "index.html", {"runs": shown, "more": more})
+        started = request.query_params.get("started", "")
+        return page(request, "index.html", {
+            "runs": shown, "more": more, "started": started if JOB_NAME.fullmatch(started) else None,
+            "token": settings.form_token(user(request) or "dev", clock()),
+        })
+
+    def user(request: Request) -> str | None:
+        email = getattr(request.state, "access_email", None)
+        return email or ("dev" if settings.single_host and not settings.require_access_jwt else None)
+
+    k8s_batch = [batch]
+    guard = {"lock": threading.Lock(), "last": None}
+
+    def get_batch():
+        if k8s_batch[0] is None:
+            from kubernetes import client, config
+
+            config.load_incluster_config()
+            k8s_batch[0] = client.BatchV1Api()
+        return k8s_batch[0]
+
+    def start_job(urls: list[str]) -> Response:
+        try:
+            jobs.check_hosts(jobs.validate_urls(urls, https_only=not settings.single_host), resolve)
+        except ValueError as e:
+            return PlainTextResponse(str(e), status_code=400)
+        with guard["lock"]:
+            now = clock()
+            if guard["last"] is not None and now - guard["last"] < MANUAL_JOB_INTERVAL:
+                return PlainTextResponse("an archive job was started recently; try again in two minutes",
+                                         status_code=429)
+            try:
+                name = jobs.create_archive_job(urls, get_batch(), now=datetime.fromtimestamp(now, UTC))
+            except jobs.JobBusy as e:
+                return PlainTextResponse(str(e), status_code=409)
+            guard["last"] = now
+        return RedirectResponse(f"{base}/?started={name}", status_code=303)
+
+    async def archive(request: Request) -> Response:
+        expected = (f"{request.url.scheme}://{request.url.netloc}" if settings.single_host
+                    else settings.app_origin).lower()
+        if (request.headers.get("sec-fetch-site") != "same-origin"
+                or (request.headers.get("origin") or "").lower() != expected):
+            return PlainTextResponse("cross-origin request refused", status_code=403)
+        if request.headers.get("content-type", "").split(";")[0].strip().lower() != FORM:
+            return PlainTextResponse(f"expected {FORM}", status_code=415)
+        body = b""
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_FORM_BYTES:
+                return PlainTextResponse("form too large", status_code=413)
+        try:
+            form = parse_qs(body.decode(), keep_blank_values=True, max_num_fields=10)
+        except ValueError:  # includes UnicodeDecodeError
+            return PlainTextResponse("bad form", status_code=400)
+        email, now = user(request), clock()
+        token = form.get("token", [""])[0]
+        if email is None or not any(
+            hmac.compare_digest(token, settings.form_token(email, now, h)) for h in (0, 1)
+        ):
+            return PlainTextResponse("form expired or invalid; reload the page", status_code=403)
+        urls = [u.strip() for u in form.get("urls", [""])[0].splitlines() if u.strip()]
+        return await run_in_threadpool(start_job, urls)
 
     def run_page(request: Request) -> Response:
         run = get_run(request.path_params["stamp"])
@@ -206,10 +333,11 @@ def create_app(settings: Settings) -> Starlette:
             Route("/run/{stamp}", run_page),
             Route("/run/{stamp}/replay", replay_page),
             Route("/runs/{path:path}", run_file),
+            Route("/archive", archive, methods=["POST"]),
             Mount("/replay", StaticFiles(directory=HERE / "static/replay")),
         ],
     )
-    app.add_middleware(Gate, settings=settings)
+    app.add_middleware(Gate, settings=settings, jwks=jwks)
     return app
 
 

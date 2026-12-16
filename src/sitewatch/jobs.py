@@ -1,0 +1,108 @@
+"""On-demand archive Jobs, copied from the archive CronJob's jobTemplate."""
+
+import ipaddress
+import socket
+from collections.abc import Callable
+from datetime import UTC, datetime
+from urllib.parse import urlsplit
+
+from kubernetes import client as k8s
+
+MAX_URLS = 50
+MAX_URL_LEN = 2048
+BLOCKED_SUFFIXES = (".svc", ".cluster.local", ".internal", ".local")
+CGNAT = ipaddress.ip_network("100.64.0.0/10")
+
+
+class JobBusy(Exception):
+    pass
+
+
+def validate_urls(urls: list[str], https_only: bool = False) -> list[str]:
+    if len(urls) > MAX_URLS:
+        raise ValueError(f"at most {MAX_URLS} URLs")
+    schemes = ("https",) if https_only else ("http", "https")
+    for u in urls:
+        p = urlsplit(u)
+        if not u or len(u) > MAX_URL_LEN:
+            raise ValueError(f"bad URL length: {u[:80]!r}")
+        # ARCHIVE_URLS is comma-joined, so a comma or whitespace would split one URL into two.
+        if p.scheme not in schemes or not p.hostname or "@" in p.netloc or any(c in u for c in ", \t\r\n"):
+            raise ValueError(f"invalid URL (need {' or '.join(schemes)}, no credentials): {u[:80]!r}")
+    return urls
+
+
+def _bad_ip(a: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return (a.is_private or a.is_loopback or a.is_link_local or a.is_multicast or a.is_reserved
+            or a.is_unspecified or a in CGNAT)
+
+
+def check_hosts(urls: list[str], resolve: Callable = socket.getaddrinfo) -> None:
+    """Refuse URLs that point inside the cluster or at private networks.
+
+    shortcut: checked at submit time only, so DNS rebinding before the crawl is not covered;
+    an egress NetworkPolicy on the crawler is the real fix.
+    """
+    for u in urls:
+        host = (urlsplit(u).hostname or "").rstrip(".")
+        if host.endswith(BLOCKED_SUFFIXES):
+            raise ValueError(f"internal host not allowed: {u[:80]!r}")
+        try:
+            addrs = [ipaddress.ip_address(host)]
+        except ValueError:
+            try:
+                addrs = [ipaddress.ip_address(i[4][0].split("%")[0]) for i in resolve(host, None)]
+            except (OSError, UnicodeError):
+                raise ValueError(f"cannot resolve host: {u[:80]!r}") from None
+        if not addrs or any(_bad_ip(a) for a in addrs):
+            raise ValueError(f"private or reserved address not allowed: {u[:80]!r}")
+
+
+def _set_env(container: k8s.V1Container, values: dict[str, str]) -> None:
+    keep = [e for e in container.env or [] if e.name not in values]
+    container.env = keep + [k8s.V1EnvVar(name=k, value=v) for k, v in values.items()]
+
+
+def _one(containers, name: str) -> k8s.V1Container:
+    found = [c for c in containers or [] if c.name == name]
+    if len(found) != 1:
+        raise LookupError(f"archive CronJob template has no single container {name!r}")
+    return found[0]
+
+
+def create_archive_job(urls: list[str] | None, batch: k8s.BatchV1Api, ns: str = "sitewatch",
+                       cronjob: str = "archive", now: datetime | None = None) -> str:
+    urls = validate_urls(list(urls or []))
+    if any(j.status and j.status.active and (j.metadata.name or "").startswith(f"{cronjob}-")
+           for j in batch.list_namespaced_job(ns).items):
+        raise JobBusy("an archive job is already running")
+    cj = batch.read_namespaced_cron_job(cronjob, ns)
+    tmpl = cj.spec.job_template
+    name = f"{cronjob}-manual-{(now or datetime.now(UTC)).astimezone(UTC):%Y%m%d%H%M%S}"
+    env = {"ARCHIVE_URLS": ",".join(urls)} if urls else {}
+    env["WAYBACK_FORCE"] = "1"
+    pod = tmpl.spec.template.spec
+    _set_env(_one(pod.init_containers, "plan"), env)
+    _set_env(_one(pod.containers, "seal"), env)
+    meta = tmpl.metadata or k8s.V1ObjectMeta()
+    job = k8s.V1Job(
+        api_version="batch/v1", kind="Job", spec=tmpl.spec,
+        metadata=k8s.V1ObjectMeta(
+            name=name, namespace=ns,
+            labels={**(meta.labels or {}), "sitewatch/trigger": "manual"},
+            annotations={**(meta.annotations or {}), "cronjob.kubernetes.io/instantiate": "manual"},
+            # same owner reference kubectl create job --from=cronjob/... sets
+            owner_references=[k8s.V1OwnerReference(api_version="batch/v1", kind="CronJob", name=cj.metadata.name,
+                                                   uid=cj.metadata.uid, controller=True,
+                                                   block_owner_deletion=True)],
+        ),
+    )
+    batch.create_namespaced_job(ns, job)
+    return name
+
+
+def job_status(name: str, batch: k8s.BatchV1Api, ns: str = "sitewatch") -> dict:
+    s = batch.read_namespaced_job(name, ns).status
+    return {"name": name, "active": s.active or 0, "succeeded": s.succeeded or 0, "failed": s.failed or 0}

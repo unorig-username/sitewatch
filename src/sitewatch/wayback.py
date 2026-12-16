@@ -26,7 +26,7 @@ def clean(s: object, n: int = 200) -> str:
 
 
 def valid_ts(ts: object) -> str | None:
-    return ts if isinstance(ts, str) and re.fullmatch(r"\d{14}", ts) else None
+    return ts if isinstance(ts, str) and re.fullmatch(r"[0-9]{14}", ts) else None
 
 
 def archive_url(ts: object, original_url: object) -> str | None:
