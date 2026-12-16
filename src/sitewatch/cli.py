@@ -12,7 +12,10 @@ def _plan(args: argparse.Namespace) -> int:
     run_dir = resolve_run_dir(Path(args.runs_dir))
     override = os.environ.get("ARCHIVE_URLS", "")
     if override.strip():
-        targets = targets_from_env(override)
+        try:
+            targets = targets_from_env(override)
+        except ValueError as e:
+            sys.exit(f"sitewatch: {e}")
     else:
         targets = CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"]).archive_targets()
     n = run_plan(run_dir, targets, on_demand=bool(override.strip()))

@@ -1,6 +1,7 @@
 import json
 from dataclasses import asdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -21,7 +22,16 @@ def build_crawl_config(targets: list[Target], page_limit: int = 300) -> dict:
 
 
 def targets_from_env(value: str) -> list[Target]:
-    return [Target(u.strip(), "page", None, "") for u in value.split(",") if u.strip()]
+    urls: list[str] = []
+    for u in (x.strip() for x in value.split(",")):
+        if not u:
+            continue
+        parts = urlsplit(u)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ValueError(f"invalid archive URL (need http/https): {u!r}")
+        if u not in urls:
+            urls.append(u)
+    return [Target(u, "page", None, "") for u in urls]
 
 
 def run_plan(run_dir: Path, targets: list[Target], on_demand: bool) -> int:

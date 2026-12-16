@@ -55,3 +55,31 @@ def test_resolve_run_dir_stamp_file(tmp_path, monkeypatch):
     monkeypatch.setenv("STAMP_FILE", str(f))
     d = resolve_run_dir(tmp_path / "runs")
     assert d == tmp_path / "runs" / "20260102T030405Z" and d.is_dir()
+
+
+def test_targets_from_env_rejects_and_dedupes():
+    import pytest
+
+    for bad in ("ftp://example.com", "file:///x", "example", "https://example.com,javascript:alert(1)"):
+        with pytest.raises(ValueError):
+            targets_from_env(bad)
+    got = targets_from_env("https://example.com/a,https://example.org,https://example.com/a")
+    assert [t.url for t in got] == ["https://example.com/a", "https://example.org"]
+
+
+def test_resolve_run_dir_rejects_bad_stamps(tmp_path, monkeypatch):
+    import pytest
+
+    runs = tmp_path / "runs"
+    for bad in ("../x", "/etc", "..", "  "):
+        monkeypatch.setenv("RUN_STAMP", bad)
+        with pytest.raises(SystemExit):
+            resolve_run_dir(runs)
+    monkeypatch.delenv("RUN_STAMP")
+    empty = tmp_path / "empty"
+    empty.write_text("\n")
+    for f in (empty, tmp_path / "missing"):
+        monkeypatch.setenv("STAMP_FILE", str(f))
+        with pytest.raises(SystemExit):
+            resolve_run_dir(runs)
+    assert not runs.exists() and not (tmp_path / "x").exists()
