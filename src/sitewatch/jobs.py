@@ -190,13 +190,15 @@ class RateLimiter:
             if slot in self._all:
                 self._all.remove(slot)
 
-    def run(self, email: str, fn: Callable[[float], T]) -> T:
-        """Claim a slot, run fn(now) outside the lock, give the slot back if fn fails."""
+    def run(self, email: str, fn: Callable[[float], T],
+            refund_if: Callable[[BaseException], bool] = lambda e: True) -> T:
+        """Claim a slot, run fn(now) outside the lock, give the slot back if fn fails and refund_if(error)."""
         slot = self.claim(email)
         try:
             return fn(slot[0])
-        except BaseException:
-            self.refund(slot)
+        except BaseException as e:
+            if refund_if(e):
+                self.refund(slot)
             raise
 
 

@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -9,6 +10,15 @@ class CDError(Exception):
         super().__init__(f"changedetection returned {status}: {body[:200]}")
         self.status = status
         self.body = body
+
+
+class WatchRejected(CDError):
+    """POST /watch answered 4xx: no watch was created."""
+
+
+def _norm(url: str) -> tuple[str, str, str, str]:
+    u = urlsplit(str(url).strip())
+    return u.scheme.lower(), u.netloc.lower(), u.path.rstrip("/"), u.query
 
 
 @dataclass(frozen=True)
@@ -52,6 +62,19 @@ class CDClient:
     def diff(self, uuid: str, frm: str, to: str) -> str:
         return self._req("GET", f"/watch/{uuid}/difference/{frm}/{to}").text
 
+    def diff_capped(self, uuid: str, frm: str, to: str, limit: int) -> tuple[bytes, bool]:
+        """At most limit bytes of the diff, read as a stream; True when there was more."""
+        with self._http.stream("GET", f"{self._base}/watch/{uuid}/difference/{frm}/{to}",
+                               headers=self._headers) as r:
+            if not r.is_success:
+                raise CDError(r.status_code, r.read()[:200].decode(errors="replace"))
+            buf = b""
+            for chunk in r.iter_bytes():
+                buf += chunk
+                if len(buf) > limit:
+                    return buf[:limit], True
+        return buf, False
+
     def _tag_uuid(self, name: str, existing: dict[str, str]) -> str:
         if name not in existing:
             existing[name] = self._req("POST", "/tag", json={"title": name}).json()["uuid"]
@@ -61,16 +84,24 @@ class CDClient:
         """Tag title to uuid."""
         return {t["title"]: t["uuid"] for t in self._req("GET", "/tags").json().values()}
 
-    def add_watch(self, url: str, tags: list[str], create_tags: bool = True) -> str:
-        """With create_tags False every tag must already exist (KeyError otherwise)."""
+    def add_watch(self, url: str, tags: list[str]) -> str:
         existing = self.tag_index()
-        ids = [self._tag_uuid(name, existing) if create_tags else existing[name] for name in tags]
-        r = self._req("POST", "/watch", json={"url": url, "tags": ids})
+        return self.create_watch(url, [self._tag_uuid(name, existing) for name in tags])
+
+    def create_watch(self, url: str, tag_ids: list[str]) -> str:
+        """POST the watch. Raises WatchRejected only when nothing was created."""
+        try:
+            r = self._req("POST", "/watch", json={"url": url, "tags": tag_ids})
+        except CDError as e:
+            if 400 <= e.status < 500:
+                raise WatchRejected(e.status, e.body) from None
+            raise
         try:
             return r.json()["uuid"]
         except (ValueError, KeyError, TypeError):
             pass  # spec says the body is plain "OK", so find the new watch by url
-        for w in self.watches():
-            if w["url"] == url:
-                return w["uuid"]
-        raise CDError(r.status_code, f"watch for {url} not found after create")
+        want = _norm(url)
+        for key, w in self.watch_index().items():
+            if isinstance(w, dict) and _norm(w.get("url", "")) == want:
+                return str(w.get("uuid") or key)
+        raise CDError(r.status_code, "watch not found after create")

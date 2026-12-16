@@ -2,7 +2,7 @@ import httpx
 import pytest
 import respx
 
-from sitewatch.cd import CDClient, CDError, Target
+from sitewatch.cd import CDClient, CDError, Target, WatchRejected
 
 BASE = "http://cd.test"
 
@@ -60,3 +60,43 @@ def test_cd_error_on_401(client):
         client.watches()
     assert e.value.status == 401
     assert e.value.body == "nope"
+
+
+@respx.mock
+def test_create_watch_ok_body_finds_by_key_and_normalized_url(client):
+    respx.post(f"{BASE}/api/v1/watch").respond(200, text="OK")
+    # list values carry no uuid; the key is the uuid, and the stored URL differs in case and trailing slash
+    respx.get(f"{BASE}/api/v1/watch").respond(200, json={
+        "w1": {"url": "https://example.com/other"}, "w9": {"url": "HTTPS://Example.COM/a/"}})
+    assert client.create_watch("https://example.com/a", ["t1"]) == "w9"
+
+
+@respx.mock
+def test_create_watch_not_found_after_create_is_not_rejected(client):
+    respx.post(f"{BASE}/api/v1/watch").respond(200, text="OK")
+    respx.get(f"{BASE}/api/v1/watch").respond(200, json={"w1": {"title": "no url"}})
+    with pytest.raises(CDError) as e:
+        client.create_watch("https://example.com/a", [])
+    assert not isinstance(e.value, WatchRejected)
+
+
+@respx.mock
+def test_create_watch_4xx_is_rejected_5xx_is_not(client):
+    route = respx.post(f"{BASE}/api/v1/watch")
+    route.respond(400, text="bad url")
+    with pytest.raises(WatchRejected):
+        client.create_watch("https://example.com/a", [])
+    route.respond(502, text="upstream")
+    with pytest.raises(CDError) as e:
+        client.create_watch("https://example.com/a", [])
+    assert not isinstance(e.value, WatchRejected)
+
+
+@respx.mock
+def test_diff_capped(client):
+    respx.get(f"{BASE}/api/v1/watch/u1/difference/1/2").respond(200, text="0123456789")
+    assert client.diff_capped("u1", "1", "2", 4) == (b"0123", True)
+    assert client.diff_capped("u1", "1", "2", 10) == (b"0123456789", False)
+    respx.get(f"{BASE}/api/v1/watch/u1/difference/1/3").respond(404, text="nope")
+    with pytest.raises(CDError):
+        client.diff_capped("u1", "1", "3", 10)

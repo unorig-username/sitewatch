@@ -6,7 +6,7 @@ import pytest
 from starlette.testclient import TestClient
 
 from sitewatch import cli
-from sitewatch.cd import CDError
+from sitewatch.cd import CDError, WatchRejected
 from sitewatch.mcp import DIFF_PAGE, UNTRUSTED
 from sitewatch.web import Settings, create_app
 
@@ -27,7 +27,8 @@ TOOLS = {"list_watches", "get_watch_history", "get_diff", "add_watch", "list_run
 class FakeCD:
     def __init__(self, diff="", fail=None, watches=None):
         self.added, self._diff, self.fail, self.watches = [], diff, fail, watches
-        self.during = None  # called inside add_watch, to look at state mid-call
+        self.during = None  # called inside create_watch, to look at state mid-call
+        self.diff_calls, self.capped = 0, False
 
     def _check(self):
         if self.fail:
@@ -44,19 +45,19 @@ class FakeCD:
         self._check()
         return ["1700000002", "1700000001"]
 
-    def diff(self, uuid, frm, to):
+    def diff_capped(self, uuid, frm, to, limit):
         self._check()
-        return self._diff
+        self.diff_calls += 1
+        return self._diff.encode()[:limit], self.capped
 
-    def tag_index(self):
-        self._check()
+    def tag_index(self):  # fail applies to the watch calls; tag lookup failures are tested on their own
         return {"archive": "t1", "archive-site": "t2", "news": "t3"}
 
-    def add_watch(self, url, tags, create_tags=True):
-        self._check()
+    def create_watch(self, url, tag_ids):
         if self.during:
             self.during()
-        self.added.append((url, tags, create_tags))
+        self._check()
+        self.added.append((url, tag_ids))
         return U1
 
 
@@ -217,9 +218,8 @@ def test_archive_now_busy(tmp_path):
 def test_add_watch(mcp):
     assert call(mcp, "add_watch", {"url": "https://example.com/x"}) == (False, U1)
     assert call(mcp, "add_watch", {"url": "https://example.com/y", "tags": ["archive-site", "news"]}) == (False, U1)
-    # create_tags False: MCP never creates tags in changedetection
-    assert mcp.cd.added == [("https://example.com/x", ["archive"], False),
-                            ("https://example.com/y", ["archive-site", "news"], False)]
+    # only ids of existing tags reach changedetection: MCP never creates tags
+    assert mcp.cd.added == [("https://example.com/x", ["t1"]), ("https://example.com/y", ["t2", "t3"])]
 
 
 def test_add_watch_own_limit_and_lock_free(mcp):
@@ -234,13 +234,29 @@ def test_add_watch_own_limit_and_lock_free(mcp):
     assert not call(mcp, "archive_now")[0]  # archive starts have their own budget
 
 
-def test_add_watch_failure_refunds(tmp_path):
+def test_add_watch_refunds_only_when_not_created(tmp_path):
     cd = FakeCD()
     app, _ = make(tmp_path, cd=cd)
     with TestClient(app, base_url=MCP) as m:
-        cd.fail = CDError(500, "x")
+        cd.fail = WatchRejected(400, "x")  # the POST itself was refused: nothing created
         for _ in range(12):
-            assert call(m, "add_watch", {"url": "https://example.com/"})[1].endswith("HTTP 500")
+            assert call(m, "add_watch", {"url": "https://example.com/"})[1].endswith("HTTP 400")
+    for fail in (CDError(500, "x"), httpx.ReadTimeout("slow"), CDError(200, "not found after create")):
+        cd = FakeCD(fail=fail)  # may have been created server side: the slot stays used
+        app, _ = make(tmp_path, cd=cd)
+        with TestClient(app, base_url=MCP) as m:
+            for _ in range(10):
+                assert not call(m, "add_watch", {"url": "https://example.com/"})[1].startswith("too many")
+            assert "too many watches" in call(m, "add_watch", {"url": "https://example.com/"})[1]
+
+
+def test_add_watch_tag_lookup_failure_uses_no_slot(tmp_path):
+    cd = FakeCD()
+    app, _ = make(tmp_path, cd=cd)
+    cd.tag_index = lambda: (_ for _ in ()).throw(httpx.ReadTimeout("slow"))
+    with TestClient(app, base_url=MCP) as m:
+        for _ in range(12):
+            assert call(m, "add_watch", {"url": "https://example.com/"})[1].endswith("unreachable")
 
 
 def test_archive_lock_not_held_and_refund(tmp_path):
@@ -291,6 +307,26 @@ def test_get_diff_paged(tmp_path):
     with TestClient(app, base_url=MCP) as m:
         _, d = call(m, "get_diff", {**args})
     assert d["truncated"] is False and d["untrusted_diff"] == "+ new line" and d["next_offset"] is None
+
+
+def test_get_diff_fetched_once_while_paging_and_capped(tmp_path):
+    cd = FakeCD(diff="x" * (3 * DIFF_PAGE))
+    app, _ = make(tmp_path, cd=cd)
+    clock = app.state.launcher.clock
+    args = {"uuid": U1, "from_timestamp": "1", "to_timestamp": "2"}
+    with TestClient(app, base_url=MCP) as m:
+        for off in (0, DIFF_PAGE, 2 * DIFF_PAGE):
+            call(m, "get_diff", {**args, "offset": off})
+        assert cd.diff_calls == 1
+        call(m, "get_diff", {**args, "to_timestamp": "3"})
+        assert cd.diff_calls == 2  # other key
+        clock.t += 61
+        call(m, "get_diff", {**args, "to_timestamp": "3"})
+        assert cd.diff_calls == 3  # cache is 60 s
+        cd.capped = True  # changedetection had more than the fetch cap
+        clock.t += 61
+        _, d = call(m, "get_diff", {**args, "offset": 2 * DIFF_PAGE})
+    assert d["next_offset"] is None and d["truncated"] is True
 
 
 @pytest.mark.parametrize("name,args", [
