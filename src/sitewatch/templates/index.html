@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}sitewatch runs{% endblock %}
+{% block body %}
+<h1>sitewatch</h1>
+<form class="card" method="post" action="{{ base }}/archive">
+  <label for="urls"><strong>Archive now</strong> <span class="mut">(optional: one URL per line; empty archives the usual set)</span></label>
+  <textarea id="urls" name="urls" placeholder="https://example.com/"></textarea>
+  <button type="submit">Archive now</button>
+</form>
+<table>
+<thead><tr><th>Run (UTC)</th><th>State</th><th>Crawled</th><th>Wayback</th><th class="wide">WACZ</th><th class="wide">SHA-256</th><th>OTS</th></tr></thead>
+<tbody>
+{% for r in runs %}
+<tr>
+  <td><a href="{{ base }}/run/{{ r.stamp }}">{{ r.when }}</a>{% if r.on_demand %} <span class="mut">(on demand)</span>{% endif %}</td>
+  <td><span class="badge {{ r.state }}">{{ r.state }}</span></td>
+  {% set c = r.crawled %}{% set w = r.wayback %}
+  <td>{{ c[0] }}/{{ c[1] }}</td>
+  <td>{{ w[0] }}/{{ w[1] }}{% if r.pages|selectattr("wb_existing")|list %} <span class="mut" title="includes existing captures">*</span>{% endif %}</td>
+  <td class="wide">{{ r.wacz.size }}</td>
+  <td class="wide mono" title="{{ r.wacz.sha256 }}">{{ r.wacz.sha256[:12] }}</td>
+  <td>{{ r.wacz.ots_state }}</td>
+</tr>
+{% else %}
+<tr><td colspan="7" class="mut">No runs yet.</td></tr>
+{% endfor %}
+</tbody>
+</table>
+<p class="mut">* includes Wayback captures that already existed before this run.</p>
+{% if more %}<p><a href="{{ base }}/?before={{ more }}">Older runs</a></p>{% endif %}
+{% endblock %}

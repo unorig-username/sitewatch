@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}sitewatch {{ run.stamp }}{% endblock %}
+{% block body %}
+{% set w = run.wacz %}{% set c = run.crawled %}{% set wb = run.wayback %}
+<p><a href="{{ base }}/">All runs</a></p>
+<h1>{{ run.when }} <span class="badge {{ run.state }}">{{ run.state }}</span>{% if run.on_demand %} <span class="mut">(on demand)</span>{% endif %}</h1>
+<table>
+<tr><th>Run</th><td class="mono">{{ run.stamp }}</td></tr>
+<tr><th>Crawled</th><td>{{ c[0] }}/{{ c[1] }}</td></tr>
+<tr><th>Wayback</th><td>{{ wb[0] }}/{{ wb[1] }}</td></tr>
+<tr><th>WACZ size</th><td>{{ w.size }}</td></tr>
+<tr><th>SHA-256</th><td class="mono" title="{{ w.sha256 }}">{{ w.sha256 or "none" }}</td></tr>
+<tr><th>OpenTimestamps</th><td>{{ w.ots_state }}{% if w.restamped %} (restamped){% endif %}</td></tr>
+{% for k in ("crawl_exit", "wacz_changed", "error", "status_upload", "notify") %}{% if k in run.raw %}
+<tr><th>{{ k }}</th><td>{{ run.raw[k] }}</td></tr>
+{% endif %}{% endfor %}
+{% if run.raw.r2 is mapping %}<tr><th>R2</th><td>{{ "ok" if run.raw.r2.ok else "not ok" }}{% if run.raw.r2.error %}: {{ run.raw.r2.error }}{% endif %}
+{% if run.raw.r2.files is mapping %}{% for n, s in run.raw.r2.files.items() %}<br><span class="mono">{{ n }}</span>: {{ s }}{% endfor %}{% endif %}</td></tr>{% endif %}
+</table>
+
+<h2>Pages</h2>
+<table>
+<thead><tr><th>URL</th><th>Crawled</th><th>Wayback</th></tr></thead>
+<tbody>
+{% for p in run.pages %}
+<tr>
+  <td class="mono">{{ p.url }}</td>
+  <td>{{ "yes" if p.crawled else "no" }}</td>
+  <td>{{ p.wb_status }}{% if p.wb_existing %} (existing capture){% endif %}
+    {% if p.wb_url %}<br><a href="{{ p.wb_url }}" rel="noopener noreferrer" target="_blank">capture</a>{% endif %}
+    {% if p.wb_message %}<br><span class="mut">{{ p.wb_message }}</span>{% endif %}</td>
+</tr>
+{% else %}
+<tr><td colspan="3" class="mut">No pages recorded.</td></tr>
+{% endfor %}
+</tbody>
+</table>
+
+<h2>Downloads</h2>
+{% set u = run.wacz_url %}
+<ul>
+{% if u %}
+<li><a href="{{ base }}{{ u }}">WACZ</a> ({{ w.size }})</li>
+<li><a href="{{ base }}{{ u }}.sha256">WACZ.sha256</a></li>
+{% if w.ots %}<li><a href="{{ base }}{{ u }}.ots">WACZ.ots</a></li>{% endif %}
+{% endif %}
+<li><a href="{{ base }}/runs/{{ run.stamp }}/status.json">status.json</a></li>
+</ul>
+
+<div class="card">
+<strong>How to verify</strong>
+<pre class="mono">sha256sum -c {{ run.stamp }}.wacz.sha256
+ots verify {{ run.stamp }}.wacz.ots</pre>
+Download the WACZ, its .sha256 and its .ots into one folder first. The proof is anchored in Bitcoin once the state is "complete".
+</div>
+
+{% if u %}
+<h2>Replay</h2>
+<replay-web-page source="{{ base }}{{ u }}" replayBase="{{ base }}/replay/"></replay-web-page>
+<script src="{{ base }}/replay/ui.js"></script>
+{% endif %}
+{% endblock %}

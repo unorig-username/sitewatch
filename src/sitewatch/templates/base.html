@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}sitewatch{% endblock %}</title>
+<style>
+:root { color-scheme: light dark; --bg:#fff; --fg:#1b1f24; --mut:#59636e; --line:#d0d7de; --card:#f6f8fa; --ok:#1a7f37; --warn:#9a6700; --bad:#cf222e; --unk:#59636e; --link:#0969da; }
+@media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --fg:#e6edf3; --mut:#9198a1; --line:#30363d; --card:#161b22; --ok:#3fb950; --warn:#d29922; --bad:#f85149; --unk:#9198a1; --link:#58a6ff; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+main { max-width: 64rem; margin: 0 auto; padding: 1rem; }
+a { color: var(--link); }
+h1 { font-size: 1.5rem; margin: .5rem 0 1rem; }
+h2 { font-size: 1.15rem; margin-top: 2rem; }
+table { width:100%; border-collapse: collapse; }
+th, td { text-align:left; padding:.5rem .6rem; border-bottom:1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+th { color: var(--mut); font-weight: 600; font-size: .85rem; }
+code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .9em; }
+.badge { display:inline-block; padding:.05rem .55rem; border-radius:999px; border:1px solid currentColor; font-size:.85rem; font-weight:600; }
+.ok { color:var(--ok); } .partial { color:var(--warn); } .failed { color:var(--bad); } .empty,.unknown { color:var(--unk); }
+.card { background:var(--card); border:1px solid var(--line); border-radius:.5rem; padding:.75rem 1rem; margin:1rem 0; }
+.mut { color: var(--mut); }
+textarea { width:100%; min-height:5rem; font:inherit; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:.4rem; padding:.5rem; }
+button { font:inherit; padding:.4rem 1rem; border-radius:.4rem; border:1px solid var(--line); background:var(--card); color:var(--fg); cursor:pointer; }
+replay-web-page { display:block; height: 70vh; border:1px solid var(--line); border-radius:.5rem; }
+@media (max-width: 40rem) { .wide { display:none; } }
+</style>
+</head>
+<body><main>{% block body %}{% endblock %}</main></body>
+</html>
