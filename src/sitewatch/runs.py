@@ -2,10 +2,11 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from urllib.parse import quote
 
-STAMP_RE = re.compile(r"\d{8}T\d{6}Z")
+STAMP_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 STATUS_CAP = 256 * 1024
 PAGES_CAP = 500
 R2_FILES_CAP = 50
@@ -69,41 +70,47 @@ class RunStatus:
             "restamped": w.get("restamped") is True,
         }
 
-    def _all_pages(self) -> list[dict]:
-        out = []
+    @cached_property
+    def _summary(self) -> tuple[list[dict], int, int, int, bool]:
+        """One pass: (first PAGES_CAP display rows, total, crawled, wayback ok, any existing)."""
+        shown, total, crawled, wb_ok, existing = [], 0, 0, 0, False
         for p in self.raw.get("pages") if isinstance(self.raw.get("pages"), list) else []:
-            p, wb = _d(p), _d(_d(p).get("wayback"))
-            out.append({
-                "url": _s(p.get("url")),
-                "crawled": p.get("crawled") is True,
-                "wb_status": _s(wb.get("status")) or "unknown",
-                "wb_url": _http(wb.get("url")),
-                "wb_message": _s(wb.get("message")),
-                "wb_existing": wb.get("existing") is True,
-            })
-        return out
+            p = _d(p)
+            wb = _d(p.get("wayback"))
+            total += 1
+            crawled += p.get("crawled") is True
+            wb_ok += wb.get("status") == "success"
+            existing = existing or wb.get("existing") is True
+            if len(shown) < PAGES_CAP:
+                shown.append({
+                    "url": _s(p.get("url")),
+                    "crawled": p.get("crawled") is True,
+                    "wb_status": _s(wb.get("status")) or "unknown",
+                    "wb_url": _http(wb.get("url")),
+                    "wb_message": _s(wb.get("message")),
+                    "wb_existing": wb.get("existing") is True,
+                })
+        return shown, total, crawled, wb_ok, existing
 
     @property
     def pages(self) -> list[dict]:
-        return self._all_pages()[:PAGES_CAP]
+        return self._summary[0]
 
     @property
     def pages_more(self) -> int:
-        return max(0, len(self._all_pages()) - PAGES_CAP)
+        return max(0, self._summary[1] - PAGES_CAP)
 
     @property
     def crawled(self) -> tuple[int, int]:
-        pg = self._all_pages()
-        return sum(p["crawled"] for p in pg), len(pg)
+        return self._summary[2], self._summary[1]
 
     @property
     def wayback(self) -> tuple[int, int]:
-        pg = self._all_pages()
-        return sum(p["wb_status"] == "success" for p in pg), len(pg)
+        return self._summary[3], self._summary[1]
 
     @property
     def wb_any_existing(self) -> bool:
-        return any(p["wb_existing"] for p in self._all_pages())
+        return self._summary[4]
 
     @property
     def extras(self) -> list[tuple[str, str]]:

@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -169,7 +170,7 @@ def test_host_dispatch(rd):
     assert app.get(f"/runs/{S}/status.json").status_code == 200
     assert app.get(wacz).status_code == 200
     # unknown host
-    other = TestClient(create_app(Settings(runs_dir=rd, public_base_url="https://app.example.com")), base_url="https://evil.test")
+    other = TestClient(create_app(Settings(runs_dir=rd, public_base_url="https://app.example.com", replay_base_url="https://replay.example.com")), base_url="https://evil.test")
     assert other.get("/").status_code == 404
 
 
@@ -189,7 +190,7 @@ def test_caps_and_truncation(rd):
     assert runs.read(d).state == "unknown"
     pages = [{"url": f"https://example.com/{i}", "crawled": True, "wayback": {"status": "success", "message": "m" * (5000 if i == 0 else 0)}}
              for i in range(600)]
-    mk(rd, "20261202T000000Z", pages=pages, error="e" * 9000,
+    mk(rd, "20261202T000000Z", pages=pages, error="e" * 4000,
        r2={"ok": True, "files": {f"f{i}": "uploaded" for i in range(80)}})
     t = client(rd).get("/run/20261202T000000Z").text
     assert "100 more not shown" in t and "m" * 501 not in t and "e" * 501 not in t
@@ -215,3 +216,46 @@ def test_non_stamp_dirs_ignored(rd):
     (rd / "junk" / "status.json").write_text("{}")
     assert [r.stamp for r in runs.load(rd)] == [S]
     assert client(rd).get("/runs/junk/status.json").status_code == 404
+
+
+def test_newline_bypass_404_on_both_hosts(rd):
+    mk(rd, S)
+    app, rep = split_client(rd)
+    for c in (app, rep, client(rd)):
+        for suffix in ("%0A", "%0D", "%00"):
+            for p in (f"/run/{S}/replay{suffix}", f"/replay/sw.js{suffix}", f"/run/{S}{suffix}",
+                      f"/runs/{S}/status.json{suffix}", "/" + suffix):
+                assert c.get(p).status_code == 404, p
+
+
+@pytest.mark.parametrize("pub,rep", [
+    ("https://app.example.com", ""), ("", "https://replay.example.com"),
+    ("app.example.com", "https://replay.example.com"), ("https:///x", "https://replay.example.com"),
+    ("http://app.example.com", "https://replay.example.com"),
+    ("https://app.example.com", "https://app.example.com:8443"),
+])
+def test_bad_host_settings_raise(rd, pub, rep):
+    with pytest.raises(ValueError):
+        Settings(runs_dir=rd, public_base_url=pub, replay_base_url=rep)
+
+
+def test_good_host_settings(rd):
+    Settings(runs_dir=rd, public_base_url="http://localhost:8000", replay_base_url="http://127.0.0.1:8001")
+    assert Settings(runs_dir=rd).single_host
+
+
+def test_many_pages_index_fast(rd):
+    pages = [{"crawled": True, "wayback": {"status": "success"}}] * 4000
+    for i in range(20):
+        mk(rd, f"2026120{i // 10}T0{i % 10}0000Z", pages=pages)
+    t0 = time.perf_counter()
+    r = client(rd).get("/")
+    assert r.status_code == 200 and "4000/4000" in r.text
+    assert time.perf_counter() - t0 < 1.0
+
+
+def test_replay_assets_cacheable_and_unicode_digits(rd):
+    c = client(rd)
+    assert c.get("/replay/ui.js").headers["cache-control"] == "public, max-age=86400"
+    assert c.get("/replay/nope.js").headers["cache-control"] == "private, no-store"
+    assert not runs.valid_stamp("\u0662" * 8 + "T000000Z")

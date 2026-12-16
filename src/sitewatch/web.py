@@ -35,14 +35,19 @@ TYPES = {
     ".ots": "application/octet-stream",
 }
 # Paths that only the replay host may serve. Everything else belongs to the app host.
-REPLAY_ONLY = re.compile(r"/replay/.*|/run/\d{8}T\d{6}Z/replay")
+REPLAY_ONLY = re.compile(r"/replay/.*|/run/[0-9]{8}T[0-9]{6}Z/replay", re.DOTALL)
 # Paths the replay host serves: the table below is the whole host dispatch.
-REPLAY_HOST_OK = re.compile(r"/replay/.*|/run/\d{8}T\d{6}Z/replay|/runs/\d{8}T\d{6}Z/.+\.wacz")
+REPLAY_HOST_OK = re.compile(
+    r"/replay/.*|/run/[0-9]{8}T[0-9]{6}Z/replay|/runs/[0-9]{8}T[0-9]{6}Z/.+\.wacz", re.DOTALL
+)
 HOST_RULES = {
     "app": lambda path: not REPLAY_ONLY.fullmatch(path),
     "replay": lambda path: bool(REPLAY_HOST_OK.fullmatch(path)),
     "all": lambda path: True,
 }
+
+
+LOCAL = {"localhost", "127.0.0.1"}
 
 
 def _host(url: str) -> str:
@@ -54,6 +59,22 @@ class Settings:
     runs_dir: Path
     public_base_url: str = ""
     replay_base_url: str = ""
+
+    def __post_init__(self):
+        for name in ("public_base_url", "replay_base_url"):
+            u = urlsplit(getattr(self, name))
+            if getattr(self, name) and not (u.scheme and u.hostname):
+                raise ValueError(f"{name} must be an absolute URL with a scheme and host")
+            if u.hostname and u.scheme != "https" and not (u.scheme == "http" and u.hostname in LOCAL):
+                raise ValueError(f"{name} must use https (http only for localhost)")
+        if bool(self.public_base_url) != bool(self.replay_base_url):
+            raise ValueError("set both PUBLIC_BASE_URL and REPLAY_BASE_URL, or neither")
+        if self.single_host is False and self.app_host == self.replay_host:
+            raise ValueError("PUBLIC_BASE_URL and REPLAY_BASE_URL must use different hosts")
+
+    @property
+    def single_host(self) -> bool:
+        return not (self.public_base_url or self.replay_base_url)
 
     @property
     def app_host(self) -> str:
@@ -94,7 +115,7 @@ class Gate:
         self.app, self.s = app, settings
 
     def role(self, host: str) -> str | None:
-        if not (self.s.app_host or self.s.replay_host):
+        if self.s.single_host:
             return "all"
         return {self.s.app_host: "app", self.s.replay_host: "replay"}.get(host) if host else None
 
@@ -104,6 +125,10 @@ class Gate:
         host = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"host"), "")
         host = host.rsplit(":", 1)[0].lower() if not host.endswith("]") else host.lower()
         path = scope["path"]
+        if any(c in path for c in "\n\r\x00"):
+            return await PlainTextResponse("not found", status_code=404, headers=self.hdr("/", False))(
+                scope, receive, send
+            )
         role = self.role(host)
         if role is None or not HOST_RULES[role](path):
             return await PlainTextResponse("not found", status_code=404, headers=self.hdr(path, False))(
@@ -115,7 +140,7 @@ class Gate:
                 h = [(k, v) for k, v in msg["headers"] if k.lower() not in (b"cache-control",)]
                 html = any(k.lower() == b"content-type" and v.startswith(b"text/html") for k, v in h)
                 have = {k.lower() for k, _ in h}
-                for k, v in self.hdr(path, html).items():
+                for k, v in self.hdr(path, html, msg["status"] == 200).items():
                     if k.lower().encode() not in have:
                         h.append((k.lower().encode(), v.encode()))
                 msg = {**msg, "headers": h}
@@ -124,10 +149,9 @@ class Gate:
         await self.app(scope, receive, wrapped)
 
     @staticmethod
-    def hdr(path: str, html: bool) -> dict[str, str]:
+    def hdr(path: str, html: bool, ok: bool = True) -> dict[str, str]:
         h = {"X-Content-Type-Options": "nosniff"}
-        if not path.startswith("/replay/"):
-            h["Cache-Control"] = "private, no-store"
+        h["Cache-Control"] = "public, max-age=86400" if ok and path.startswith("/replay/") else "private, no-store"
         if html:
             h.update({
                 "Content-Security-Policy": REPLAY_CSP if REPLAY_ONLY.fullmatch(path) else APP_CSP,
