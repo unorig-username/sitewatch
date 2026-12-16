@@ -38,3 +38,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.uv]
+# sse-starlette 4.0.1 shipped 2026-12-15, the day before this pin; stay one release back until it has aged.
+constraint-dependencies = ["sse-starlette==4.0.0"]

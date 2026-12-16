@@ -17,8 +17,10 @@ uv run ruff check
 ## Status page
 
 ```
-RUNS_DIR=/work/runs PUBLIC_BASE_URL= uvicorn --factory sitewatch.web:app
+RUNS_DIR=/work/runs uv run sitewatch serve
 ```
+
+`sitewatch serve` is the only supported way to run the app: it turns off proxy headers and sets connection limits. It listens on `127.0.0.1:8080` by default and refuses any other `--host` unless Access is required.
 
 `PUBLIC_BASE_URL` and `REPLAY_BASE_URL` are optional. When set, the app and the replay run on separate hosts (replayed pages must not share an origin with the app). When both are empty everything is served on one host, for local use.
 
@@ -26,11 +28,11 @@ Set `REQUIRE_ACCESS_JWT=1`, `CF_ACCESS_TEAM_DOMAIN` (for example `myteam.cloudfl
 
 ## MCP server
 
-`sitewatch serve --host 0.0.0.0 --port 8080 [--require-access-jwt]` runs the same app under uvicorn (proxy headers are not trusted). AI clients reach Streamable HTTP (stateless, JSON responses) at `/mcp`. Tools: `list_watches`, `get_watch_history`, `get_diff`, `add_watch`, `list_runs`, `get_run`, `archive_now`, `run_status`.
+`sitewatch serve --host 0.0.0.0 --port 8080 --require-access-jwt` also serves MCP over Streamable HTTP (stateless, JSON responses, POST only) at `/mcp`. Tools: `list_watches`, `get_watch_history`, `get_diff`, `add_watch`, `list_runs`, `get_run`, `archive_now`, `run_status`.
 
-- `MCP_BASE_URL` (https, its own host) serves only `/mcp` and `/healthz`; the app and replay hosts answer 404 for `/mcp`. In single-host mode leave it empty and `/mcp` is on the one host.
-- With Access on, `/mcp` needs a `Cf-Access-Jwt-Assertion` for `CF_ACCESS_MCP_AUD` (or `CF_ACCESS_AUD` when unset; both accept a comma-separated list), otherwise 401. A request with an `Origin` other than `MCP_BASE_URL` gets 403.
-- `add_watch` and `archive_now` share the rate limit and URL rules of "Archive now". `CD_URL` and `CD_API_KEY` point at changedetection.io; the client is built on first use.
+- `MCP_BASE_URL` (https, its own host) serves only `/mcp` and `/healthz`; the app and replay hosts answer 404 for `/mcp`. It needs `REQUIRE_ACCESS_JWT=1` and its own Access application: set `CF_ACCESS_MCP_AUD` (a comma-separated list, sharing no audience with `CF_ACCESS_AUD`). A missing or wrong JWT gets 401, and an `Origin` other than `MCP_BASE_URL` gets 403.
+- In single-host mode leave `MCP_BASE_URL` empty. `/mcp` is then served only to a loopback peer that uses `localhost`, `127.0.0.1` or `[::1]` as the Host, with any `Origin` matching that host and port.
+- `archive_now` shares the rate limit and URL rules of "Archive now". `add_watch` has its own limit (10 per user and 30 overall per 10 minutes) and only uses tags that already exist in changedetection. `CD_URL` and `CD_API_KEY` point at changedetection.io; the client is built on first use.
 
 ### Vendored replayweb.page 2.5.8
 

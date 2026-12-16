@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import TypeVar
 from urllib.parse import urlsplit
 
 from kubernetes import client as k8s
@@ -26,6 +27,7 @@ FORBIDDEN = re.compile(r"[\x00-\x20\x7f\\$,]|\s")
 
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 MANUAL_JOB_INTERVAL = 120
 BUSY = "an archive job was started recently; try again in two minutes"
 
@@ -151,15 +153,61 @@ def job_status(name: str, batch: k8s.BatchV1Api, ns: str = "sitewatch") -> dict:
     return {"name": name, "active": s.active or 0, "succeeded": s.succeeded or 0, "failed": s.failed or 0}
 
 
+class RateLimiter:
+    """Sliding-window limits per email and overall. The lock guards only the bookkeeping, never the work."""
+
+    def __init__(self, window: float, per_email: int, total: int, message: str,
+                 clock: Callable[[], float] = time.time):
+        self.window, self.per_email, self.total, self.message, self.clock = window, per_email, total, message, clock
+        self._lock = threading.Lock()
+        self._all: list[tuple[float, str]] = []
+
+    def _prune(self, now: float) -> None:
+        self._all = [(t, e) for t, e in self._all if now - t < self.window]
+
+    def _full(self, email: str) -> bool:
+        return len(self._all) >= self.total or sum(e == email for _, e in self._all) >= self.per_email
+
+    def check(self, email: str) -> None:
+        """Cheap early refusal (before DNS or API calls); claim() decides."""
+        with self._lock:
+            self._prune(self.clock())
+            if self._full(email):
+                raise RateLimited(self.message)
+
+    def claim(self, email: str) -> tuple[float, str]:
+        with self._lock:
+            now = self.clock()
+            self._prune(now)
+            if self._full(email):
+                raise RateLimited(self.message)
+            slot = (now, email)
+            self._all.append(slot)
+            return slot
+
+    def refund(self, slot: tuple[float, str]) -> None:
+        with self._lock:
+            if slot in self._all:
+                self._all.remove(slot)
+
+    def run(self, email: str, fn: Callable[[float], T]) -> T:
+        """Claim a slot, run fn(now) outside the lock, give the slot back if fn fails."""
+        slot = self.claim(email)
+        try:
+            return fn(slot[0])
+        except BaseException:
+            self.refund(slot)
+            raise
+
+
 class Launcher:
     """Starts manual archive Jobs for POST /archive and the MCP tools, behind one shared rate limit."""
 
     def __init__(self, https_only: bool, batch: k8s.BatchV1Api | None = None,
                  resolve: Callable = socket.getaddrinfo, clock: Callable[[], float] = time.time):
         self.https_only, self._batch, self.resolve, self.clock = https_only, batch, resolve, clock
-        self._lock = threading.Lock()
-        self._last: float | None = None
-        self._by_email: dict[str, float] = {}
+        # One start per two minutes overall, so also per user.
+        self.limiter = RateLimiter(MANUAL_JOB_INTERVAL, 1, 1, BUSY, clock)
 
     def batch(self) -> k8s.BatchV1Api:
         if self._batch is None:
@@ -169,31 +217,11 @@ class Launcher:
             self._batch = k8s.BatchV1Api()
         return self._batch
 
-    def _limited(self, email: str, now: float) -> bool:
-        recent = lambda t: t is not None and now - t < MANUAL_JOB_INTERVAL
-        return recent(self._last) or recent(self._by_email.get(email))
-
-    def check(self, email: str) -> None:
-        """Cheap early refusal, before any DNS lookup."""
-        if self._limited(email, self.clock()):
-            raise RateLimited(BUSY)
-
-    def run_limited[T](self, email: str, fn: Callable[[float], T]) -> T:
-        """Run fn(now) and use up the slot, unless this user or anyone started something recently."""
-        self.check(email)
-        with self._lock:
-            now = self.clock()
-            if self._limited(email, now):
-                raise RateLimited(BUSY)
-            result = fn(now)
-            self._last = self._by_email[email] = now
-        return result
-
     def start(self, urls: list[str], email: str) -> str:
         """Raises RateLimited, ValueError (bad URL), JobBusy or StartFailed."""
-        self.check(email)
+        self.limiter.check(email)
         check_hosts(validate_urls(urls, https_only=self.https_only), self.resolve)
-        return self.run_limited(email, lambda now: self._create(urls, now))
+        return self.limiter.run(email, lambda now: self._create(urls, now))
 
     def _create(self, urls: list[str], now: float) -> str:
         try:

@@ -38,9 +38,13 @@ def _serve(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     if args.require_access_jwt:
         env["REQUIRE_ACCESS_JWT"] = "1"
+    if env.get("REQUIRE_ACCESS_JWT") != "1" and args.host not in ("127.0.0.1", "::1", "localhost"):
+        sys.exit(f"sitewatch: refusing to listen on {args.host} without Access; "
+                 "set REQUIRE_ACCESS_JWT=1 (or --require-access-jwt) or use --host 127.0.0.1")
     # proxy_headers off: request.client stays the real peer, which the dev loopback check relies on.
     uvicorn.run(create_app(Settings.from_env(env)), host=args.host, port=args.port, proxy_headers=False,
-                access_log=True, server_header=False)
+                access_log=True, server_header=False, limit_concurrency=64, timeout_graceful_shutdown=10,
+                timeout_keep_alive=5)
     return 0
 
 

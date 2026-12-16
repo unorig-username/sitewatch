@@ -80,6 +80,14 @@ def _origin(url: str) -> str:
     return f"{u.scheme}://{u.netloc}".lower()
 
 
+def _loopback(ip: str) -> bool:
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return (a.ipv4_mapped or a).is_loopback if a.version == 6 else a.is_loopback
+
+
 def _auds(value: str) -> list[str]:
     return [a.strip() for a in value.split(",") if a.strip()]
 
@@ -122,6 +130,11 @@ class Settings:
                 raise ValueError("mcp_base_url must use https")
             if self.mcp_host in (self.app_host, self.replay_host):
                 raise ValueError("MCP_BASE_URL must use its own host")
+            # Its own Access application, so an app token is never accepted on /mcp or the other way round.
+            if not (self.require_access_jwt and _auds(self.cf_access_mcp_aud)):
+                raise ValueError("MCP_BASE_URL needs REQUIRE_ACCESS_JWT=1 and CF_ACCESS_MCP_AUD")
+            if set(_auds(self.cf_access_mcp_aud)) & set(_auds(self.cf_access_aud)):
+                raise ValueError("CF_ACCESS_MCP_AUD must not share an audience with CF_ACCESS_AUD")
 
     @property
     def single_host(self) -> bool:
@@ -186,8 +199,8 @@ class Gate:
             jwks = access.jwks_client(settings.cf_access_team_domain)
         self.jwks = jwks
 
-    async def deny(self, scope, receive, send, status: int, text: str):
-        h = self.hdr("/", False, False)
+    async def deny(self, scope, receive, send, status: int, text: str, extra: dict | None = None):
+        h = self.hdr("/", False, False) | (extra or {})
         if scope["path"] == "/mcp":  # MCP clients expect a JSON-RPC shaped body
             body = {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": text}}
             return await JSONResponse(body, status_code=status, headers=h)(scope, receive, send)
@@ -217,14 +230,22 @@ class Gate:
             return await self.deny(scope, receive, send, 404, "not found")
         is_mcp = path == "/mcp"
         if is_mcp:
+            if scope["method"] != "POST":  # no standalone SSE streams, no session DELETE
+                return await self.deny(scope, receive, send, 405, "method not allowed", {"Allow": "POST"})
             # DNS rebinding guard: a browser page elsewhere must not drive the MCP endpoint.
             origin = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"origin"), None)
-            own = _origin(self.s.mcp_base_url) if self.s.mcp_base_url else f"{scope['scheme']}://{raw_host}".lower()
-            if origin is not None and origin.lower() != own:
-                return await self.deny(scope, receive, send, 403, "cross-origin request refused")
+            if self.s.mcp_base_url:
+                ok = origin is None or origin.lower() == _origin(self.s.mcp_base_url)
+            else:
+                # Single-host dev mode: only a localhost name, from a loopback peer, same-origin if a browser.
+                rh = raw_host.lower()
+                ok = (host.strip("[]") in DEV_HOSTS and _loopback((scope.get("client") or ("",))[0])
+                      and (origin is None or origin.lower() in (f"http://{rh}", f"https://{rh}")))
+            if not ok:
+                return await self.deny(scope, receive, send, 403, "cross-origin or non-local request refused")
         if self.s.require_access_jwt:
             token = next((v.decode("latin-1") for k, v in scope["headers"] if k == b"cf-access-jwt-assertion"), "")
-            aud = _auds(self.s.cf_access_mcp_aud or self.s.cf_access_aud if is_mcp else self.s.cf_access_aud)
+            aud = _auds((self.s.cf_access_mcp_aud or self.s.cf_access_aud) if is_mcp else self.s.cf_access_aud)
             try:
                 email = await run_in_threadpool(
                     access.verify_access_jwt, token, self.s.cf_access_team_domain, aud, self.jwks
@@ -299,11 +320,7 @@ def create_app(
         return "dev" if settings.single_host and request.url.hostname in DEV_HOSTS and loopback_peer(request) else None
 
     def loopback_peer(request: Request) -> bool:
-        try:
-            a = ipaddress.ip_address(request.client.host if request.client else "")
-        except ValueError:
-            return False
-        return (a.ipv4_mapped or a).is_loopback if a.version == 6 else a.is_loopback
+        return _loopback(request.client.host if request.client else "")
 
     launcher = jobs.Launcher(https_only=not settings.single_host, batch=batch, resolve=resolve, clock=clock)
 
@@ -390,7 +407,3 @@ def create_app(
     app.add_middleware(Gate, settings=settings, jwks=jwks)
     return app
 
-
-def app() -> Starlette:
-    """uvicorn entry point: uvicorn --factory sitewatch.web:app"""
-    return create_app(Settings.from_env())

@@ -57,9 +57,14 @@ class CDClient:
             existing[name] = self._req("POST", "/tag", json={"title": name}).json()["uuid"]
         return existing[name]
 
-    def add_watch(self, url: str, tags: list[str]) -> str:
-        existing = {t["title"]: t["uuid"] for t in self._req("GET", "/tags").json().values()}
-        ids = [self._tag_uuid(name, existing) for name in tags]
+    def tag_index(self) -> dict[str, str]:
+        """Tag title to uuid."""
+        return {t["title"]: t["uuid"] for t in self._req("GET", "/tags").json().values()}
+
+    def add_watch(self, url: str, tags: list[str], create_tags: bool = True) -> str:
+        """With create_tags False every tag must already exist (KeyError otherwise)."""
+        existing = self.tag_index()
+        ids = [self._tag_uuid(name, existing) if create_tags else existing[name] for name in tags]
         r = self._req("POST", "/watch", json={"url": url, "tags": ids})
         try:
             return r.json()["uuid"]
