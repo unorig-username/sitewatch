@@ -36,6 +36,25 @@ def test_archive_targets_merges_tags(client):
 
 
 @respx.mock
+def test_no_wayback_hosts_covers_watches_without_archive_tags(client):
+    respx.get(f"{BASE}/api/v1/tags").respond(200, json={"t9": {"uuid": "t9", "title": "no-wayback"}})
+    respx.get(f"{BASE}/api/v1/watch", params={"tag": "no-wayback"}).respond(200, json={
+        "u1": watch("u1", "https://Example.net:8443/private"), "u2": watch("u2", "source:https://example.org/x"),
+        "u3": watch("u3", "https://example.net/other")})
+    assert client.no_wayback_hosts() == ["example.net", "example.org"]
+
+
+@respx.mock
+@pytest.mark.parametrize("tags", [{"t1": {"uuid": "t1", "title": "archive"}}, "no host"])
+def test_no_wayback_hosts_fails_closed(client, tags):
+    respx.get(f"{BASE}/api/v1/tags").respond(200, json=tags if isinstance(tags, dict)
+                                              else {"t9": {"uuid": "t9", "title": "no-wayback"}})
+    respx.get(f"{BASE}/api/v1/watch").respond(200, json={"u1": watch("u1", "not a url")})
+    with pytest.raises(CDError):
+        client.no_wayback_hosts()
+
+
+@respx.mock
 def test_add_watch_creates_missing_tag(client):
     respx.get(f"{BASE}/api/v1/tags").respond(200, json={"t1": {"uuid": "t1", "title": "archive"}})
     created = respx.post(f"{BASE}/api/v1/tag").respond(201, json={"uuid": "t2"})

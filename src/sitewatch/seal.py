@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
 
@@ -236,31 +236,42 @@ def redact(url: str) -> str:
 NO_WAYBACK = "excluded (no-wayback)"
 
 
-def _no_wayback_rules(manifest: dict) -> list[tuple[str, str]] | None:
-    """(url, scope) pairs kept off Wayback; None when the manifest cannot say, and then nothing is submitted."""
+def _no_wayback_rules(manifest: dict) -> list[str] | None:
+    """Hosts kept off Wayback; None when the manifest cannot say, and then nothing is submitted."""
     try:
-        rules = [(t["url"], t["scope"]) for t in manifest["no_wayback"]]
+        hosts = manifest["no_wayback"]
+        if not isinstance(hosts, list):
+            return None
+        hosts = list(hosts)
         for t in manifest["targets"]:
             if not isinstance(t["wayback"], bool):
                 return None
             if not t["wayback"]:
-                rules.append((t["url"], t["scope"]))
-    except (KeyError, TypeError, AttributeError):
+                hosts.append(urlsplit(t["url"]).hostname or "")
+    except (KeyError, TypeError, AttributeError, ValueError):
         return None
-    return rules if all(isinstance(u, str) and s in ("page", "host") for u, s in rules) else None
+    return hosts if all(isinstance(h, str) for h in hosts) else None
 
 
-def _host(u: str) -> str:
-    return (urlsplit(u).hostname or "").removeprefix("www.")
-
-
-def _excluded(u: str, rules: list[tuple[str, str]]) -> bool:
-    """Same page (scheme, www., trailing slash ignored), or any page on a host-scope rule's host."""
-    key = lambda x: (_host(x), urlsplit(x).path.rstrip("/"), urlsplit(x).query)
+def _norm_host(h: str) -> str | None:
+    """Lowercase ASCII (IDNA) host without trailing dots or a leading www.; None when it cannot be encoded."""
+    h = unquote(h).rstrip(".")
     try:
-        return any(key(u) == key(r) or (s == "host" and _host(u) == _host(r)) for r, s in rules)
+        h = h.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    return h.removeprefix("www.") or None
+
+
+def _excluded(u: str, hosts: list[str]) -> bool:
+    """u's host equals, or is a subdomain of, an excluded host. Whole hosts only: paths never matter."""
+    try:
+        hu = _norm_host(urlsplit(u).hostname or "")
     except ValueError:
         return True  # unparseable: keep it off Wayback
+    if hu is None:
+        return True
+    return any(hr is None or hu == hr or hu.endswith("." + hr) for hr in map(_norm_host, hosts))
 
 
 def upgrade_stamps(
@@ -495,8 +506,7 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
             st["wacz"]["ots_r2"] = "skipped"
     if r2 and not st["r2"].get("skipped"):
         red = dict(manifest, targets=[dict(t, url=redact(t.get("url", ""))) for t in manifest.get("targets", [])])
-        rules = _no_wayback_rules(manifest)
-        red["no_wayback"] = None if rules is None else [dict(t, url=redact(t["url"])) for t in manifest["no_wayback"]]
+        red["no_wayback"] = manifest.get("no_wayback") if _no_wayback_rules(manifest) is not None else None
         red_f = run_dir / ".manifest.r2.json"
         _write(red_f, json.dumps(red, indent=2))
         files = [(wacz, wacz.name), (sha_f, sha_f.name), (ots_f, ots_f.name) if ots_ok else None, (red_f, "manifest.json")]

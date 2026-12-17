@@ -44,10 +44,11 @@ def create_internal_app(token: str, cd) -> Starlette:
         if not hmac.compare_digest(got, want):
             return PlainTextResponse("forbidden", status_code=403)
         try:
-            found = await run_in_threadpool(cd.archive_targets)
+            found, no_wb = await run_in_threadpool(lambda: (cd.archive_targets(), cd.no_wayback_hosts()))
         except (CDError, httpx.HTTPError, ValueError, KeyError, TypeError):
             return PlainTextResponse("changedetection unavailable", status_code=502)
-        return JSONResponse({"targets": [asdict(t) for t in found]})
+        # no_wayback: hosts of ALL no-wayback watches, also those not tagged archive/archive-site
+        return JSONResponse({"targets": [asdict(t) for t in found], "no_wayback": no_wb})
 
     app = Starlette(routes=[Route("/internal/targets", targets, methods=["GET"])])
     app.router.redirect_slashes = False  # anything but the exact path is a 404, not a redirect

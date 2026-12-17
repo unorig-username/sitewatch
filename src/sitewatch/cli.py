@@ -17,22 +17,23 @@ def _plan(args: argparse.Namespace) -> int:
     override = os.environ.get("ARCHIVE_URLS", "")
     targets_url = os.environ.get("TARGETS_URL", "")
 
-    def tagged() -> list[Target]:
+    def tagged() -> tuple[list[Target], list[str]]:
         if targets_url:
             return fetch_targets(targets_url, os.environ["INTERNAL_TOKEN"])
         # dev only: the archive Job uses TARGETS_URL and holds no changedetection key
-        return check_targets(CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"]).archive_targets())
+        cd = CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"])
+        return check_targets(cd.archive_targets()), cd.no_wayback_hosts()
 
     no_wayback = None
     try:
         if override.strip():
             targets = targets_from_env(override)
-            try:  # typed URLs on a no-wayback target's host must stay off Wayback too
-                no_wayback = [t for t in tagged() if not t.wayback]
+            try:  # typed URLs on a no-wayback watch's host must stay off Wayback too
+                no_wayback = tagged()[1]
             except Exception as e:  # noqa: BLE001, unknown list: seal then submits nothing to Wayback
                 print(f"sitewatch: no-wayback list unavailable, Wayback off for this run: {e}", file=sys.stderr)
         else:
-            targets = tagged()
+            targets, no_wayback = tagged()
     except (ValueError, httpx.HTTPError) as e:
         sys.exit(f"sitewatch: {e}")
     n = run_plan(run_dir, targets, on_demand=bool(override.strip()),

@@ -55,17 +55,30 @@ class CDClient:
 
     def archive_targets(self) -> list[Target]:
         found: dict[str, Target] = {}
-        # Same tag filter as archive/archive-site; an API error here fails the whole call (fail closed).
-        # An unknown tag filters to nothing, so a renamed or deleted tag must not quietly re-enable Wayback.
-        if "no-wayback" not in self.tag_index():
-            raise CDError(409, "tag 'no-wayback' is missing in changedetection; create it before archiving")
-        no_wb = {w["url"] for w in self.watches("no-wayback")}
+        no_wb = {w["url"] for w in self._no_wayback_watches()}
         for tag, scope in (("archive", "page"), ("archive-site", "host")):
             for w in self.watches(tag):
                 lc = w.get("last_changed")
                 lc = lc if isinstance(lc, int) and not isinstance(lc, bool) and 0 <= lc <= MAX_EPOCH else None
                 found[w["url"]] = Target(w["url"], scope, w.get("uuid"), w.get("title") or "", lc, w["url"] not in no_wb)
         return sorted(found.values(), key=lambda t: t.url)
+
+    def _no_wayback_watches(self) -> list[dict]:
+        # Same tag filter as archive/archive-site; an API error here fails the whole call (fail closed).
+        # An unknown tag filters to nothing, so a renamed or deleted tag must not quietly re-enable Wayback.
+        if "no-wayback" not in self.tag_index():
+            raise CDError(409, "tag 'no-wayback' is missing in changedetection; create it before archiving")
+        return self.watches("no-wayback")
+
+    def no_wayback_hosts(self) -> list[str]:
+        """Hosts of every watch tagged no-wayback, archived or not. A watch without a host fails the call."""
+        hosts = set()
+        for w in self._no_wayback_watches():
+            h = urlsplit(str(w["url"]).removeprefix("source:")).hostname
+            if not h:
+                raise CDError(422, f"no-wayback watch without a host: {str(w['url'])[:80]!r}")
+            hosts.add(h)
+        return sorted(hosts)
 
     def history(self, uuid: str) -> list[str]:
         r = self._req("GET", f"/watch/{uuid}/history")

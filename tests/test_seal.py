@@ -809,7 +809,7 @@ NW_URLS = ["https://example.com/a", "https://www.example.net/x", "https://exampl
 def test_no_wayback_target_and_host_skipped_others_submitted_state_ok(tmp_path):
     d = make_run(tmp_path, crawled=NW_URLS, urls=NW_URLS)
     m = json.loads((d / "manifest.json").read_text())
-    m["targets"][0]["wayback"] = False  # page scope: only this URL
+    m["targets"][0]["wayback"] = False  # page scope: still its whole host
     m["targets"][2].update(scope="host", wayback=False)  # host scope: www. variant and other paths too
     _set_manifest(d, targets=m["targets"])
     mock_wayback()
@@ -826,7 +826,7 @@ def test_no_wayback_target_and_host_skipped_others_submitted_state_ok(tmp_path):
 def test_on_demand_typed_url_on_no_wayback_host_skipped(tmp_path):
     d = make_run(tmp_path, crawled=["https://Example.net/typed", "https://example.org"],
                  urls=["https://Example.net/typed", "https://example.org/"])
-    _set_manifest(d, on_demand=True, no_wayback=[{"url": "https://www.example.net/", "scope": "host"}])
+    _set_manifest(d, on_demand=True, no_wayback=["www.example.net"])
     mock_wayback()
     respx.get(HC).mock(return_value=httpx.Response(200))
     st = seal(d, CFG, **Fakes().kw())
@@ -838,9 +838,9 @@ def test_on_demand_typed_url_on_no_wayback_host_skipped(tmp_path):
 @pytest.mark.parametrize("bad", [
     {"no_wayback": None},  # on-demand run whose target fetch failed
     {"no_wayback": "x"},
-    {"no_wayback": [{"url": 1, "scope": "page"}]},
-    {"no_wayback": [{"url": "https://example.net/", "scope": "any"}]},
-    {"no_wayback": [{"url": "https://example.net/"}]},
+    {"no_wayback": [{"url": "https://example.net/", "scope": "host"}]},  # pre-fix format
+    {"no_wayback": [1]},
+    {"no_wayback": ["example.net", None]},
     "drop no_wayback",
     "wayback string",
     "drop wayback",
@@ -877,3 +877,40 @@ def test_missing_or_malformed_manifest_submits_nothing(tmp_path, content):
     respx.get(HC).mock(return_value=httpx.Response(200))
     st = seal(d, CFG, **Fakes().kw())
     assert not post.called and st["state"] == "failed"
+
+
+@pytest.mark.parametrize(("url", "hosts", "out"), [
+    ("https://example.net./page", ["example.net"], True),  # H1 trailing dot on the URL
+    ("https://example.net/page", ["example.net."], True),  # ... or on the watch
+    ("https://xn--bcher-kva.example/", ["bücher.example"], True),  # M1 punycode vs Unicode
+    ("https://bücher.example/", ["xn--bcher-kva.example"], True),
+    ("https://BLOG.example.net/x", ["example.net"], True),  # M3 subdomains
+    ("https://www2.example.net/", ["www.example.net"], True),  # www. stripped from the rule
+    ("https://example.net/", ["www.example.net"], True),
+    ("https://user@example.net:8443/Private?x=1", ["example.net"], True),  # M2 any path, port, userinfo
+    ("https://ex%61mple.net/", ["example.net"], True),
+    ("https://badexample.net/", ["example.net"], False),  # label boundary
+    ("https://example.net.evil.org/", ["example.net"], False),
+    ("https://example.org/", ["example.net"], False),
+    ("https://example.org/", ["a" * 64 + ".example.com"], True),  # rule that cannot be encoded: fail closed
+    ("https://" + "a" * 64 + ".example.org/", ["example.net"], True),  # URL that cannot be encoded
+    ("https://[::1/", ["example.net"], True),  # unparseable
+    ("https://example.org/", [""], True),
+])
+def test_excluded_matches_whole_hosts(url, hosts, out):
+    from sitewatch.seal import _excluded
+
+    assert _excluded(url, hosts) is out
+
+
+@respx.mock
+def test_scheduled_no_wayback_only_watch_host_skipped(tmp_path):
+    # H2: a watch tagged no-wayback but not archive/archive-site still keeps its host off Wayback
+    urls = ["https://sub.example.net/page", "https://example.org/"]
+    d = make_run(tmp_path, crawled=urls, urls=urls)
+    _set_manifest(d, no_wayback=["example.net"])
+    mock_wayback()
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    st = seal(d, CFG, **Fakes().kw())
+    assert _submitted(respx.routes[0]) == ["https://example.org/"]
+    assert st["pages"][0]["wayback"]["message"] == "excluded (no-wayback)" and st["state"] == "ok"

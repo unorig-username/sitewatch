@@ -62,8 +62,9 @@ def check_targets(targets: list[Target]) -> list[Target]:
     return targets
 
 
-def fetch_targets(url: str, token: str, http: httpx.Client | None = None) -> list[Target]:
-    """Targets from sitewatch-app's internal listener, so the archive Job never talks to changedetection."""
+def fetch_targets(url: str, token: str, http: httpx.Client | None = None) -> tuple[list[Target], list[str]]:
+    """Targets and no-wayback hosts from sitewatch-app's internal listener, so the archive Job never talks
+    to changedetection."""
     body = b""
     with (http or httpx.Client(timeout=60)).stream("GET", url, headers={"X-Internal-Token": token}) as r:
         if not r.is_success:
@@ -73,22 +74,26 @@ def fetch_targets(url: str, token: str, http: httpx.Client | None = None) -> lis
             if len(body) > MAX_TARGETS_BYTES:
                 raise ValueError(f"reply from {url} is too large")
     try:
+        reply = json.loads(body)
         found = [
             # wayback is required: a reply without it cannot say which targets stay off Wayback
             Target(t["url"], t["scope"], t.get("uuid"), t.get("title") or "", t.get("last_changed"), t["wayback"])
-            for t in json.loads(body)["targets"]
+            for t in reply["targets"]
         ]
+        no_wb = reply["no_wayback"]
+        if not isinstance(no_wb, list) or not all(isinstance(h, str) and h for h in no_wb):
+            raise ValueError
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ValueError(f"unexpected reply from {url}") from None
-    return check_targets(found)
+    return check_targets(found), no_wb
 
 
 def run_plan(run_dir: Path, targets: list[Target], on_demand: bool, work_dir: Path | None = None,
-             no_wayback: list[Target] | None = None) -> int:
+             no_wayback: list[str] | None = None) -> int:
     """work_dir/<stamp> gets the files the crawl container reads, so it never needs /runs.
 
-    no_wayback: the tagged targets whose URLs or hosts seal must keep off Wayback; None means unknown,
-    and seal then submits nothing. Defaults to the targets' own wayback flags."""
+    no_wayback: hosts of every no-wayback watch, which seal keeps off Wayback with their subdomains;
+    None means unknown, and seal then submits nothing."""
     config = yaml.safe_dump(build_crawl_config(targets), sort_keys=False)
     urls = "".join(t.url + "\n" for t in targets)
     for d in (run_dir, work_dir / run_dir.name) if work_dir else (run_dir,):
@@ -97,9 +102,7 @@ def run_plan(run_dir: Path, targets: list[Target], on_demand: bool, work_dir: Pa
         (d / "urls.txt").write_text(urls)
         if not targets:
             (d / "EMPTY").write_text("")
-    if no_wayback is None and not on_demand:
-        no_wayback = [t for t in targets if not t.wayback]
     manifest = {"stamp": run_dir.name, "on_demand": on_demand, "targets": [asdict(t) for t in targets],
-                "no_wayback": None if no_wayback is None else [{"url": t.url, "scope": t.scope} for t in no_wayback]}
+                "no_wayback": no_wayback}
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return len(targets)

@@ -108,7 +108,7 @@ def test_plan_from_targets_url_writes_runs_and_work(tmp_path, monkeypatch):
     route = respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": [
         {"url": "https://example.com/a", "scope": "page", "uuid": "u1", "title": "A", "wayback": True},
         {"url": "https://example.org/", "scope": "host", "uuid": None, "title": "", "wayback": True},
-    ]}))
+    ], "no_wayback": []}))
     main(["plan", "--runs-dir", str(tmp_path / "runs")])
     assert route.calls.last.request.headers["x-internal-token"] == TOKEN
     d, w = tmp_path / "runs" / "20260101T000000Z", tmp_path / "work" / "20260101T000000Z"
@@ -143,7 +143,7 @@ def test_plan_targets_url_http_error_fails(tmp_path, monkeypatch):
 @respx.mock
 def test_plan_empty_writes_empty_to_work_too(tmp_path, monkeypatch):
     _plan_env(tmp_path, monkeypatch)
-    respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": []}))
+    respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": [], "no_wayback": []}))
     main(["plan", "--runs-dir", str(tmp_path / "runs")])
     assert (tmp_path / "runs" / "20260101T000000Z" / "EMPTY").exists()
     assert (tmp_path / "work" / "20260101T000000Z" / "EMPTY").exists()
@@ -202,8 +202,8 @@ def test_fetch_targets_accepts_int_null_or_missing_last_changed():
     ts = [{"url": "https://example.com/a", "scope": "page", "last_changed": 1700000000, "wayback": True},
           {"url": "https://example.com/b", "scope": "page", "last_changed": None, "wayback": True},
           {"url": "https://example.com/c", "scope": "page", "wayback": True}]
-    respx.get("http://app/internal/targets").mock(return_value=httpx.Response(200, json={"targets": ts}))
-    assert [t.last_changed for t in fetch_targets("http://app/internal/targets", "tok")] == [1700000000, None, None]
+    respx.get("http://app/internal/targets").mock(return_value=httpx.Response(200, json={"targets": ts, "no_wayback": []}))
+    assert [t.last_changed for t in fetch_targets("http://app/internal/targets", "tok")[0]] == [1700000000, None, None]
 
 
 @respx.mock
@@ -225,11 +225,11 @@ def test_scheduled_plan_lists_no_wayback_targets(tmp_path, monkeypatch):
     respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": [
         {"url": "https://example.com/a", "scope": "page", "wayback": True},
         {"url": "https://example.net/", "scope": "host", "wayback": False},
-    ]}))
+    ], "no_wayback": ["example.net", "example.org"]}))
     main(["plan", "--runs-dir", str(tmp_path / "runs")])
     m = json.loads((tmp_path / "runs" / "20260101T000000Z" / "manifest.json").read_text())
     assert [t["wayback"] for t in m["targets"]] == [True, False]
-    assert m["no_wayback"] == [{"url": "https://example.net/", "scope": "host"}]
+    assert m["no_wayback"] == ["example.net", "example.org"]
 
 
 @respx.mock
@@ -239,15 +239,18 @@ def test_on_demand_plan_still_fetches_no_wayback_targets(tmp_path, monkeypatch):
     respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": [
         {"url": "https://example.com/a", "scope": "page", "wayback": True},
         {"url": "https://example.net/", "scope": "host", "wayback": False},
-    ]}))
+    ], "no_wayback": ["example.net", "example.org"]}))
     main(["plan", "--runs-dir", str(tmp_path / "runs")])
     m = json.loads((tmp_path / "runs" / "20260101T000000Z" / "manifest.json").read_text())
     assert [t["url"] for t in m["targets"]] == ["https://www.example.net/typed"]
-    assert m["on_demand"] is True and m["no_wayback"] == [{"url": "https://example.net/", "scope": "host"}]
+    assert m["on_demand"] is True and m["no_wayback"] == ["example.net", "example.org"]
 
 
 @respx.mock
-@pytest.mark.parametrize("reply", [httpx.Response(502, text="down"), httpx.Response(200, json={"targets": "x"})])
+@pytest.mark.parametrize("reply", [httpx.Response(502, text="down"), httpx.Response(200, json={"targets": "x"}),
+                                   httpx.Response(200, json={"targets": []}),
+                                   httpx.Response(200, json={"targets": [], "no_wayback": [1]}),
+                                   httpx.Response(200, json={"targets": [], "no_wayback": [""]})])
 def test_on_demand_plan_target_fetch_failure_marks_no_wayback_unknown(tmp_path, monkeypatch, reply):
     _plan_env(tmp_path, monkeypatch)
     monkeypatch.setenv("ARCHIVE_URLS", "https://example.org/typed")
@@ -255,3 +258,16 @@ def test_on_demand_plan_target_fetch_failure_marks_no_wayback_unknown(tmp_path, 
     main(["plan", "--runs-dir", str(tmp_path / "runs")])
     m = json.loads((tmp_path / "runs" / "20260101T000000Z" / "manifest.json").read_text())
     assert m["no_wayback"] is None and [t["url"] for t in m["targets"]] == ["https://example.org/typed"]
+
+
+@respx.mock
+@pytest.mark.parametrize("no_wb", ["missing", None, "example.net", [None], [""]])
+def test_scheduled_plan_exits_without_valid_no_wayback_hosts(tmp_path, monkeypatch, no_wb):
+    _plan_env(tmp_path, monkeypatch)
+    reply = {"targets": [{"url": "https://example.com/a", "scope": "page", "wayback": True}]}
+    if no_wb != "missing":
+        reply["no_wayback"] = no_wb
+    respx.get(TURL).mock(return_value=httpx.Response(200, json=reply))
+    with pytest.raises(SystemExit):
+        main(["plan", "--runs-dir", str(tmp_path / "runs")])
+    assert not (tmp_path / "runs" / "20260101T000000Z" / "manifest.json").exists()

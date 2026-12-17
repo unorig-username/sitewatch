@@ -20,6 +20,9 @@ class FakeCD:
             raise CDError(500, "secret detail")
         return T
 
+    def no_wayback_hosts(self):
+        return ["example.net"]
+
 
 def client(cd=None):
     return TestClient(create_internal_app(TOKEN, cd or FakeCD()), base_url="http://sitewatch-app-internal:8081")
@@ -31,7 +34,7 @@ def test_targets_with_token():
     assert r.json() == {"targets": [
         {"url": "https://example.com/a", "scope": "page", "uuid": "u1", "title": "A", "last_changed": None, "wayback": True},
         {"url": "https://example.org/", "scope": "host", "uuid": None, "title": "", "last_changed": None, "wayback": True},
-    ]}
+    ], "no_wayback": ["example.net"]}
     assert r.headers["x-content-type-options"] == "nosniff" and "no-store" in r.headers["cache-control"]
 
 
