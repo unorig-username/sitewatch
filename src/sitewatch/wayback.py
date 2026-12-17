@@ -13,6 +13,10 @@ class WaybackError(Exception):
     pass
 
 
+class RateLimited(WaybackError):
+    pass
+
+
 class Existing(Exception):
     """Wayback already holds a recent capture, so no job was started."""
 
@@ -40,7 +44,7 @@ def _headers(access: str, secret: str) -> dict:
 
 def _json(r: httpx.Response) -> dict:
     if r.status_code == 429:
-        raise WaybackError("rate limited by Wayback (429)")
+        raise RateLimited("rate limited by Wayback (429)")
     try:
         j = r.json()
     except ValueError:

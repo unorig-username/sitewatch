@@ -22,6 +22,7 @@ from sitewatch.plan import MAX_TARGETS_BYTES
 OtsRunner = Callable[[list[str]], tuple[int, str]]
 Alert = Callable[[str, str, str], None]
 SUBMIT_GAP_S = 15
+SUBMIT_RETRY_WAITS_S = (30, 60, 120)  # transient network errors and 429 only
 PAGES_CAP = 50 * 1024 * 1024
 COPY_CAP = 10 * 1000**3  # default per-file cap for copies out of CRAWL_DIR (SEAL_COPY_CAP_BYTES)
 SPARSE_SLACK = 1 << 20  # allocated may trail apparent size by this much before a file counts as sparse
@@ -498,7 +499,14 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
                 sleep(SUBMIT_GAP_S)
             submitted += 1
             try:
-                job = wayback.submit(u, cfg.ia_access, cfg.ia_secret, cfg.wayback_force)
+                for wait in (*SUBMIT_RETRY_WAITS_S, None):
+                    try:
+                        job = wayback.submit(u, cfg.ia_access, cfg.ia_secret, cfg.wayback_force)
+                        break
+                    except (httpx.TransportError, wayback.RateLimited):
+                        if wait is None or clock() + wait >= deadline:
+                            raise
+                        sleep(wait)
                 left = max(1.0, min(600.0, deadline - clock()))
                 r = wayback.poll(job, left, access=cfg.ia_access, secret=cfg.ia_secret, sleep=sleep, clock=clock)
                 old_capture = r["status"] == "success" and bool(r["timestamp"]) and r["timestamp"] < run_ts

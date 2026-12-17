@@ -170,7 +170,7 @@ def test_reseal_changed_wacz_restamps_and_flags(tmp_path):
 @respx.mock
 def test_seal_wayback_error_does_not_block_upload(tmp_path):
     d = make_run(tmp_path, crawled=URLS[:1])
-    respx.post(SAVE).mock(side_effect=[httpx.Response(429, text="busy"), httpx.Response(200, text="<html>")])
+    respx.post(SAVE).mock(side_effect=[*[httpx.Response(429, text="busy")] * 4, httpx.Response(200, text="<html>")])
     respx.get(HC).mock(return_value=httpx.Response(200))
     f = Fakes()
     st = seal(d, CFG, **f.kw())
@@ -744,3 +744,46 @@ def test_r2_interrupted_prior_is_not_a_baseline(tmp_path):
         t["last_changed"] = OLD
     (d / "manifest.json").write_text(json.dumps(m))
     assert seal(d, CFG, **f.kw())["r2_reason"] == "baseline"
+
+
+def _retry_seal(tmp_path, side_effect, deadline=10800):
+    d = make_run(tmp_path, crawled=URLS[:1], urls=URLS[:1])
+    route = respx.post(SAVE).mock(side_effect=side_effect)
+    respx.get(f"{SAVE}/status/spn2-1").mock(
+        return_value=httpx.Response(200, json={"status": "success", "timestamp": "20260101000000", "original_url": URLS[0]})
+    )
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    now, sleeps = [0.0], []
+
+    def sleep(s):
+        sleeps.append(s)
+        now[0] += s
+
+    cfg = SealConfig(**{**CFG.__dict__, "seal_deadline_s": deadline})
+    st = seal(d, cfg, **Fakes().kw(sleep=sleep, clock=lambda: now[0]))
+    return st["pages"][0]["wayback"], sleeps, route.call_count
+
+
+@respx.mock
+def test_wayback_submit_retries_refused_then_succeeds(tmp_path):
+    ok = httpx.Response(200, json={"job_id": "spn2-1"})
+    wb, sleeps, calls = _retry_seal(tmp_path, [httpx.ConnectError("refused"), httpx.Response(429), ok])
+    assert wb["status"] == "success" and sleeps == [30, 60] and calls == 3
+
+
+@respx.mock
+def test_wayback_submit_gives_up_after_four_attempts(tmp_path):
+    wb, sleeps, calls = _retry_seal(tmp_path, httpx.ConnectError("refused"))
+    assert wb["status"] == "error" and sleeps == [30, 60, 120] and calls == 4
+
+
+@respx.mock
+def test_wayback_submit_retry_stops_at_deadline(tmp_path):
+    wb, sleeps, calls = _retry_seal(tmp_path, httpx.ConnectError("refused"), deadline=80)
+    assert wb["status"] == "error" and sleeps == [30] and calls == 2
+
+
+@respx.mock
+def test_wayback_submit_does_not_retry_other_errors(tmp_path):
+    wb, sleeps, calls = _retry_seal(tmp_path, httpx.Response(200, json={"message": "captured 5 times today"}))
+    assert wb["status"] == "error" and sleeps == [] and calls == 1
