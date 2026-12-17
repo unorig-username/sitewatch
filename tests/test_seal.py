@@ -404,3 +404,71 @@ def test_upgrade_stamps_retries_failed_stamp(tmp_path):
     w = json.loads((d / "status.json").read_text())["wacz"]
     assert (w["ots"], w["ots_state"], w["ots_r2"]) == (f"{WACZ}.ots", "pending", "uploaded")
     assert f.ots_calls[0][0] == "stamp" and f.keys == [P + f"{WACZ}.ots", P + "status.json"]
+
+
+def make_crawl(tmp_path, d):
+    """Move the crawl output of a make_run() run into a separate CRAWL_DIR, as the crawl container leaves it."""
+    import shutil
+
+    crawl = tmp_path / "crawl"
+    (crawl / STAMP).mkdir(parents=True)
+    shutil.move(d / "collections", crawl / STAMP / "collections")
+    shutil.move(d / "crawl.exit", crawl / STAMP / "crawl.exit")
+    return crawl
+
+
+@respx.mock
+def test_seal_copies_from_crawl_dir_and_hashes_copy(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    d = make_run(runs)
+    crawl = make_crawl(tmp_path, d)
+    src = crawl / STAMP / "collections" / STAMP
+    (src / "extra.bin").write_bytes(b"not copied")
+    (src / "pages" / "extraPages.jsonl").write_text("{}\n")
+    mock_wayback()
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    f = Fakes()
+    st = seal(d, CFG.__class__(**{**CFG.__dict__, "crawl_dir": crawl}), **f.kw())
+
+    dst = d / "collections" / STAMP
+    assert st["state"] == "ok", st["error"]
+    assert (dst / WACZ).read_bytes() == (src / WACZ).read_bytes() and not (dst / WACZ).is_symlink()
+    assert (dst / "pages" / "pages.jsonl").read_bytes() == (src / "pages" / "pages.jsonl").read_bytes()
+    assert not (dst / "extra.bin").exists() and not (dst / "pages" / "extraPages.jsonl").exists()
+    assert st["wacz"]["sha256"] == hashlib.sha256((dst / WACZ).read_bytes()).hexdigest()
+    assert st["crawl_exit"] == 0 and (d / "crawl.exit").read_text().strip() == "0"
+    assert all(p["crawled"] for p in st["pages"])
+
+
+def test_seal_refuses_symlinked_wacz_in_crawl_dir(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    d = make_run(runs)
+    crawl = make_crawl(tmp_path, d)
+    src = crawl / STAMP / "collections" / STAMP
+    secret = tmp_path / "secret.wacz"
+    secret.write_bytes(b"evidence from somewhere else")
+    (src / WACZ).unlink()
+    (src / WACZ).symlink_to(secret)
+    f = Fakes()
+    st = seal(d, CFG.__class__(**{**CFG.__dict__, "crawl_dir": crawl, "hc_ping_url": None}), **f.kw())
+    assert st["state"] == "failed" and "symlink" in st["error"]
+    assert not (d / "collections" / STAMP / WACZ).exists() and f.ots_calls == []
+
+
+def test_seal_refuses_symlinked_dir_in_crawl_dir(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    d = make_run(runs)
+    crawl = make_crawl(tmp_path, d)
+    real = tmp_path / "elsewhere"
+    (crawl / STAMP / "collections").rename(real)
+    (crawl / STAMP / "collections").symlink_to(real)
+    st = seal(d, CFG.__class__(**{**CFG.__dict__, "crawl_dir": crawl, "hc_ping_url": None}), **Fakes().kw())
+    assert st["state"] == "failed" and "symlink" in st["error"]
+
+
+def test_seal_crawl_dir_from_env():
+    assert SealConfig.from_env({"CRAWL_DIR": "/crawl"}).crawl_dir == Path("/crawl")
+    assert SealConfig.from_env({}).crawl_dir is None

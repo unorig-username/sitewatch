@@ -34,6 +34,15 @@ Set `REQUIRE_ACCESS_JWT=1`, `CF_ACCESS_TEAM_DOMAIN` (for example `myteam.cloudfl
 - In single-host mode leave `MCP_BASE_URL` empty. `/mcp` is then served only to a loopback peer that uses `localhost`, `127.0.0.1` or `[::1]` as the Host, with any `Origin` matching that host and port.
 - `archive_now` shares the rate limit and URL rules of "Archive now". `add_watch` has its own limit (10 per user and 30 overall per 10 minutes) and only uses tags that already exist in changedetection. `CD_URL` and `CD_API_KEY` point at changedetection.io; the client is built on first use.
 
+## Archive Job
+
+The archive Job runs `sitewatch plan`, then the Browsertrix crawl, then `sitewatch seal`. The crawl loads hostile third-party pages, so it gets neither changedetection nor `/runs`:
+
+- `sitewatch serve --internal-port 8081` adds a second, cluster-only listener with one route, `GET /internal/targets`, which answers the archive targets as JSON when the `X-Internal-Token` header equals `INTERNAL_TOKEN` (at least 32 characters; the server will not start without it). Every other path on that port is 404 and no app, replay or MCP route is served there. It needs `CD_URL` and `CD_API_KEY`.
+- `sitewatch plan` reads targets from `TARGETS_URL` with `INTERNAL_TOKEN` (falling back to `CD_URL`/`CD_API_KEY` only when `TARGETS_URL` is unset, for development). `ARCHIVE_URLS` still overrides both. Every URL must be http or https. It writes `crawl-config.yaml`, `urls.txt` and, for no targets, `EMPTY` to both `/runs/<stamp>/` and `$WORK_DIR/<stamp>/` (default `/work`).
+- The crawl reads `/work/<stamp>/crawl-config.yaml` and writes under `/crawl/<stamp>` (`--cwd`), including `crawl.exit`.
+- `sitewatch seal` with `CRAWL_DIR` set copies only `collections/<stamp>/<stamp>.wacz` and `pages/pages.jsonl` from `CRAWL_DIR/<stamp>/` into `/runs/<stamp>/` (regular files only, no symlinks, 50 GB per file) and reads `crawl.exit` from there, then hashes and uploads the copies.
+
 ### Vendored replayweb.page 2.5.8
 
 `src/sitewatch/static/replay/ui.js` and `sw.js` come from the npm package

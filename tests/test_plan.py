@@ -1,5 +1,8 @@
 import json
 
+import httpx
+import pytest
+import respx
 import yaml
 
 from sitewatch.cd import Target
@@ -28,6 +31,7 @@ def test_env_override_skips_api(tmp_path, monkeypatch):
     monkeypatch.setenv("ARCHIVE_URLS", "https://example.com/x, https://example.org/y")
     monkeypatch.setenv("RUN_STAMP", "20260101T000000Z")
     monkeypatch.delenv("CD_URL", raising=False)  # would fail if the API were touched
+    monkeypatch.setenv("WORK_DIR", str(tmp_path / "work"))
     main(["plan", "--runs-dir", str(tmp_path)])
     d = tmp_path / "20260101T000000Z"
     m = json.loads((d / "manifest.json").read_text())
@@ -83,3 +87,63 @@ def test_resolve_run_dir_rejects_bad_stamps(tmp_path, monkeypatch):
         with pytest.raises(SystemExit):
             resolve_run_dir(runs)
     assert not runs.exists() and not (tmp_path / "x").exists()
+
+
+TOKEN = "t" * 32
+TURL = "http://sitewatch-app-internal:8081/internal/targets"
+
+
+def _plan_env(tmp_path, monkeypatch):
+    monkeypatch.delenv("ARCHIVE_URLS", raising=False)
+    monkeypatch.delenv("CD_URL", raising=False)  # would fail if changedetection were touched
+    monkeypatch.setenv("RUN_STAMP", "20260101T000000Z")
+    monkeypatch.setenv("TARGETS_URL", TURL)
+    monkeypatch.setenv("INTERNAL_TOKEN", TOKEN)
+    monkeypatch.setenv("WORK_DIR", str(tmp_path / "work"))
+
+
+@respx.mock
+def test_plan_from_targets_url_writes_runs_and_work(tmp_path, monkeypatch):
+    _plan_env(tmp_path, monkeypatch)
+    route = respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": [
+        {"url": "https://example.com/a", "scope": "page", "uuid": "u1", "title": "A"},
+        {"url": "https://example.org/", "scope": "host", "uuid": None, "title": ""},
+    ]}))
+    main(["plan", "--runs-dir", str(tmp_path / "runs")])
+    assert route.calls.last.request.headers["x-internal-token"] == TOKEN
+    d, w = tmp_path / "runs" / "20260101T000000Z", tmp_path / "work" / "20260101T000000Z"
+    m = json.loads((d / "manifest.json").read_text())
+    assert m["on_demand"] is False and [t["scope"] for t in m["targets"]] == ["page", "host"]
+    for name in ("crawl-config.yaml", "urls.txt"):
+        assert (w / name).read_text() == (d / name).read_text()
+    assert yaml.safe_load((w / "crawl-config.yaml").read_text())["seeds"][1] == {
+        "url": "https://example.org/", "scopeType": "host"}
+    assert not (w / "manifest.json").exists() and not (w / "EMPTY").exists()
+
+
+@respx.mock
+def test_plan_targets_url_rejects_bad_url_and_scope(tmp_path, monkeypatch):
+    _plan_env(tmp_path, monkeypatch)
+    for bad in ({"url": "file:///etc/passwd", "scope": "page"}, {"url": "https://example.com", "scope": "any"},
+                {"url": "javascript:alert(1)", "scope": "page"}):
+        respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": [bad]}))
+        with pytest.raises(SystemExit):
+            main(["plan", "--runs-dir", str(tmp_path / "runs")])
+    assert not (tmp_path / "runs" / "20260101T000000Z" / "crawl-config.yaml").exists()
+
+
+@respx.mock
+def test_plan_targets_url_http_error_fails(tmp_path, monkeypatch):
+    _plan_env(tmp_path, monkeypatch)
+    respx.get(TURL).mock(return_value=httpx.Response(403, text="forbidden"))
+    with pytest.raises(SystemExit):
+        main(["plan", "--runs-dir", str(tmp_path / "runs")])
+
+
+@respx.mock
+def test_plan_empty_writes_empty_to_work_too(tmp_path, monkeypatch):
+    _plan_env(tmp_path, monkeypatch)
+    respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": []}))
+    main(["plan", "--runs-dir", str(tmp_path / "runs")])
+    assert (tmp_path / "runs" / "20260101T000000Z" / "EMPTY").exists()
+    assert (tmp_path / "work" / "20260101T000000Z" / "EMPTY").exists()

@@ -1,10 +1,13 @@
 import argparse
+import asyncio
 import os
 import sys
 from pathlib import Path
 
+import httpx
+
 from sitewatch.cd import CDClient
-from sitewatch.plan import run_plan, targets_from_env
+from sitewatch.plan import check_targets, fetch_targets, run_plan, targets_from_env
 from sitewatch.runctx import resolve_run_dir
 from sitewatch.seal import SealConfig, seal
 
@@ -12,14 +15,17 @@ from sitewatch.seal import SealConfig, seal
 def _plan(args: argparse.Namespace) -> int:
     run_dir = resolve_run_dir(Path(args.runs_dir))
     override = os.environ.get("ARCHIVE_URLS", "")
-    if override.strip():
-        try:
+    targets_url = os.environ.get("TARGETS_URL", "")
+    try:
+        if override.strip():
             targets = targets_from_env(override)
-        except ValueError as e:
-            sys.exit(f"sitewatch: {e}")
-    else:
-        targets = CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"]).archive_targets()
-    n = run_plan(run_dir, targets, on_demand=bool(override.strip()))
+        elif targets_url:
+            targets = fetch_targets(targets_url, os.environ["INTERNAL_TOKEN"])
+        else:  # dev only: the archive Job uses TARGETS_URL and holds no changedetection key
+            targets = check_targets(CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"]).archive_targets())
+    except (ValueError, httpx.HTTPError) as e:
+        sys.exit(f"sitewatch: {e}")
+    n = run_plan(run_dir, targets, on_demand=bool(override.strip()), work_dir=Path(os.environ.get("WORK_DIR") or "/work"))
     print(f"planned {n} target(s) in {run_dir}")
     return 0
 
@@ -41,10 +47,34 @@ def _serve(args: argparse.Namespace) -> int:
     if env.get("REQUIRE_ACCESS_JWT") != "1" and args.host not in ("127.0.0.1", "::1", "localhost"):
         sys.exit(f"sitewatch: refusing to listen on {args.host} without Access; "
                  "set REQUIRE_ACCESS_JWT=1 (or --require-access-jwt) or use --host 127.0.0.1")
+    internal = None
+    if args.internal_port:
+        from sitewatch.internal import MIN_TOKEN, create_internal_app
+
+        token = env.get("INTERNAL_TOKEN") or ""
+        if len(token) < MIN_TOKEN:
+            sys.exit(f"sitewatch: --internal-port needs INTERNAL_TOKEN of at least {MIN_TOKEN} characters")
+        if not (env.get("CD_URL") and env.get("CD_API_KEY")):
+            sys.exit("sitewatch: --internal-port needs CD_URL and CD_API_KEY")
+        internal = create_internal_app(token, CDClient(env["CD_URL"], env["CD_API_KEY"]))
     # proxy_headers off: request.client stays the real peer, which the dev loopback check relies on.
-    uvicorn.run(create_app(Settings.from_env(env)), host=args.host, port=args.port, proxy_headers=False,
-                access_log=True, server_header=False, limit_concurrency=64, timeout_graceful_shutdown=10,
-                timeout_keep_alive=5)
+    kw = {"host": args.host, "proxy_headers": False, "access_log": True, "server_header": False,
+          "limit_concurrency": 64, "timeout_graceful_shutdown": 10, "timeout_keep_alive": 5}
+    app = create_app(Settings.from_env(env))
+    if internal is None:
+        uvicorn.run(app, port=args.port, **kw)
+        return 0
+
+    async def both() -> None:
+        servers = [uvicorn.Server(uvicorn.Config(app, port=args.port, **kw)),
+                   uvicorn.Server(uvicorn.Config(internal, port=args.internal_port, lifespan="off", **kw))]
+        tasks = [asyncio.create_task(s.serve()) for s in servers]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for s in servers:  # one listener down takes the other with it, so the pod restarts whole
+            s.should_exit = True
+        await asyncio.gather(*tasks)
+
+    asyncio.run(both())
     return 0
 
 
@@ -60,6 +90,8 @@ def main(argv: list[str] | None = None) -> None:
     sv = sub.add_parser("serve", help="serve the status page, replay and MCP endpoint")
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8080)
+    sv.add_argument("--internal-port", type=int, default=0,
+                    help="also serve GET /internal/targets for the archive Job on this port (0: off)")
     sv.add_argument("--require-access-jwt", action="store_true", help="same as REQUIRE_ACCESS_JWT=1")
     sv.set_defaults(fn=_serve)
     args = p.parse_args(argv)

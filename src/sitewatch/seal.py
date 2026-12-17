@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -20,6 +21,7 @@ OtsRunner = Callable[[list[str]], tuple[int, str]]
 Alert = Callable[[str, str, str], None]
 SUBMIT_GAP_S = 15
 PAGES_CAP = 50 * 1024 * 1024
+COPY_CAP = 50 * 1000**3  # per file copied out of CRAWL_DIR
 
 
 class R2(Protocol):
@@ -47,6 +49,7 @@ class SealConfig:
     apprise_url: str | None = None
     wayback_force: bool = False
     seal_deadline_s: int = 10800
+    crawl_dir: Path | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> SealConfig:
@@ -63,6 +66,7 @@ class SealConfig:
             apprise_url=g("APPRISE_URL"),
             wayback_force=env.get("WAYBACK_FORCE") == "1",
             seal_deadline_s=int(deadline) if deadline.isdigit() else 10800,
+            crawl_dir=Path(env["CRAWL_DIR"]) if env.get("CRAWL_DIR") else None,
         )
 
     @property
@@ -252,6 +256,55 @@ def upgrade_stamps(
     return n
 
 
+def _open_crawl(base: Path, rel: str) -> int | None:
+    """fd of base/rel for reading, None if absent. The crawl ran hostile pages: no symlink anywhere, regular file."""
+    cur = base
+    for part in rel.split("/"):
+        cur = cur / part
+        if cur.is_symlink():
+            raise UnsafePath(f"refusing symlink in crawl dir: {rel}")
+    try:
+        fd = os.open(cur, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise UnsafePath(f"cannot open {rel} in crawl dir: {type(e).__name__}") from None
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise UnsafePath(f"not a regular file in crawl dir: {rel}")
+    return fd
+
+
+def _copy_from_crawl(crawl: Path, run_dir: Path, rel: str) -> None:
+    """Stream crawl/rel to run_dir/rel (tmp file, fsync, rename), capped at COPY_CAP bytes."""
+    fd = _open_crawl(crawl, rel)
+    if fd is None:
+        return
+    dst = run_dir / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _check(run_dir, dst.parent)
+    tmp = dst.with_name(f".{dst.name}.copy")
+    _unlink_link(tmp)
+    n = 0
+    try:
+        with os.fdopen(fd, "rb") as src, tmp.open("wb") as out:
+            while chunk := src.read(1 << 20):
+                n += len(chunk)
+                if n > COPY_CAP:
+                    raise UnsafePath(f"{rel} in crawl dir is over {COPY_CAP} bytes")
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+    dfd = os.open(dst.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _crawled_urls(pages_jsonl: Path) -> set[str]:
     with pages_jsonl.open("rb") as fh:
         data = fh.read(PAGES_CAP)
@@ -280,6 +333,15 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
     if (run_dir / "EMPTY").exists():
         st["state"] = "empty"
         return
+    if cfg.crawl_dir:
+        # The crawl container never sees /runs; take only the WACZ and page list, then work on the copies.
+        src = cfg.crawl_dir / stamp
+        for p in (wacz, pj):
+            _copy_from_crawl(src, run_dir, str(p.relative_to(run_dir)))
+        fd = _open_crawl(src, "crawl.exit")
+        if fd is not None:
+            with os.fdopen(fd, "rb") as fh:
+                _write(run_dir / "crawl.exit", fh.read(64).decode("ascii", "replace"))
     try:
         st["crawl_exit"] = int((run_dir / "crawl.exit").read_text().strip())
     except (OSError, ValueError):
