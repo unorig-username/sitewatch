@@ -21,7 +21,7 @@ from sitewatch.seal import SealConfig, seal
 
 
 def _plan(args: argparse.Namespace) -> int:
-    run_dir = resolve_run_dir(Path(args.runs_dir))
+    run_dir = resolve_run_dir(Path(args.runs_dir), new=True)
     override = os.environ.get("ARCHIVE_URLS", "")
     targets_url = os.environ.get("TARGETS_URL", "")
 

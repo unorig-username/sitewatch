@@ -431,3 +431,11 @@ def test_history_last_kept_and_bad_entries(tmp_path):
     assert h.attempts == {"k": "20260102T000000Z"}
     assert h.kept == {"k": {"stamp": "20260101T000000Z", "fingerprint": "f1", "r2_ok": False}}
     assert h.last_attempt("k", "https://example.com/") == "20260102T000000Z"
+
+
+def test_plan_refuses_a_stamp_that_is_already_taken(tmp_path, monkeypatch):
+    monkeypatch.setenv("RUN_STAMP", "20260101T000000Z")
+    resolve_run_dir(tmp_path, new=True)
+    with pytest.raises(SystemExit, match="already exists"):
+        resolve_run_dir(tmp_path, new=True)
+    assert resolve_run_dir(tmp_path).name == "20260101T000000Z"  # seal reuses it
