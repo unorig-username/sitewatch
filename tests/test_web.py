@@ -265,3 +265,111 @@ def test_run_page_shows_r2_skipped(rd):
     mk(rd, "20261201T000000Z", r2={"ok": True, "skipped": True, "files": {}}, r2_reason="no change since 20261130T000000Z")
     t = client(rd).get("/run/20261201T000000Z").text
     assert "skipped (no change since 20261130T000000Z)" in t and "not ok" not in t
+
+
+K1, K2, K3 = "0b3c6a52-7e0f-4c1e-9d55-2f1f7f2b9a10", "u-0123456789abcdef", "f00d"
+
+
+def mk2(runs_dir: Path, stamp: str = S) -> Path:
+    """A version 2 run: K1 changed and kept (offsite, wayback), K2 unchanged, K3 failed."""
+    d = runs_dir / stamp
+    (d / K1).mkdir(parents=True)
+    (d / K1 / f"{K1}.wacz").write_bytes(WACZ)
+    (d / K1 / f"{K1}.wacz.sha256").write_text(f"abc  {K1}.wacz\n")
+    (d / K1 / f"{K1}.wacz.ots").write_bytes(b"ots")
+    page = {"url": "https://example.com/", "crawled": True,
+            "wayback": {"status": "success", "url": "https://web.archive.org/web/1/https://example.com/",
+                        "message": None, "existing": False}}
+    base = {"scope": "page", "attempted": True, "crawl_exit": 0, "fingerprint": "f" * 64, "error": None,
+            "r2": {"ok": True, "skipped": True, "files": {}, "error": None}, "pages": [], "wacz": None}
+    st = {"version": 2, "stamp": stamp, "state": "partial", "on_demand": False, "error": None, "notify": {},
+          "captures": [
+              base | {"key": K1, "url": "https://example.com/", "title": "Example <b>", "offsite": True, "wayback": True,
+                      "state": "ok", "changed": True, "kept": True, "unchanged_since": None, "pages": [page],
+                      "wacz": {"path": f"{K1}/{K1}.wacz", "bytes": 2048, "sha256": "ab" * 32,
+                               "ots": f"{K1}.wacz.ots", "ots_state": "pending"},
+                      "r2": {"ok": True, "skipped": False, "files": {f"{K1}.wacz": "uploaded"}, "error": None}},
+              base | {"key": K2, "url": "https://example.org/", "title": "", "offsite": False, "wayback": False,
+                      "state": "unchanged", "changed": False, "kept": False, "unchanged_since": "20261130T060000Z"},
+              base | {"key": K3, "url": "https://example.net/", "title": "", "offsite": False, "wayback": False,
+                      "state": "failed", "changed": None, "kept": False, "unchanged_since": None,
+                      "error": "crawl exit 1, no WACZ"},
+          ]}
+    (d / "status.json").write_text(json.dumps(st))
+    return d
+
+
+def test_v2_run_lists_captures(rd):
+    mk2(rd)
+    r = runs.read(rd / S)
+    assert r.v2 and r.counts == {"total": 3, "changed": 1, "kept": 1, "unchanged": 1, "failed": 1}
+    assert r.crawled == (1, 1) and r.wayback == (1, 1) and r.kept_size == "2.0 KB"
+    t = client(rd).get(f"/run/{S}").text
+    assert "Example &lt;b&gt;" in t and "https://example.org/" in t
+    assert 'unchanged since <a href="/run/20261130T060000Z">2026-11-30 06:00 UTC</a>' in t
+    assert f'href="/runs/{S}/{K1}/{K1}.wacz"' in t and f'href="/runs/{S}/{K1}/{K1}.wacz.ots"' in t
+    assert f'href="/run/{S}/{K1}/replay"' in t
+    assert f"/run/{S}/{K2}/replay" not in t and f"{K2}.wacz" not in t
+    assert "crawl exit 1, no WACZ" in t and "not opted in" in t
+    i = client(rd).get("/").text
+    assert "1 changed, 1 kept of 3" in i and "2.0 KB" in i
+
+
+def test_v2_wacz_url_needs_own_layout(rd):
+    d = mk2(rd)
+    st = json.loads((d / "status.json").read_text())
+    st["captures"][0]["wacz"]["path"] = f"{K2}/{K2}.wacz"  # status.json may not point a capture elsewhere
+    st["captures"][1]["key"] = "../x"
+    (d / "status.json").write_text(json.dumps(st))
+    cs = runs.read(d).captures
+    assert cs[0]["wacz_url"] is None and cs[0]["replay"] is None and cs[1]["key"] == ""
+    assert client(rd).get(f"/run/{S}/{K1}/replay").status_code == 404
+
+
+def test_v2_files_served_with_strict_layout(rd, tmp_path):
+    d = mk2(rd)
+    (d / K1 / "other.wacz").write_bytes(WACZ)
+    (d / "bad_key").mkdir()
+    (d / "bad_key" / "bad_key.wacz").write_bytes(WACZ)
+    (d / K2).mkdir()
+    (d / K2 / f"{K2}.wacz").symlink_to(d / K1 / f"{K1}.wacz")
+    c = client(rd)
+    for suffix in ("", ".sha256", ".ots"):
+        assert c.get(f"/runs/{S}/{K1}/{K1}.wacz{suffix}").status_code == 200
+    assert c.get(f"/runs/{S}/{K1}/{K1}.wacz", headers={"Range": "bytes=0-3"}).status_code == 206
+    for p in (f"/runs/{S}/{K1}/other.wacz", f"/runs/{S}/bad_key/bad_key.wacz", f"/runs/{S}/{K2}/{K2}.wacz",
+              f"/runs/{S}/{K1}/{K1}.sha256", f"/runs/{S}/{K1}/%2e%2e/{K1}/{K1}.wacz"):
+        assert c.get(p).status_code == 404, p
+
+
+def test_v2_replay_per_capture(rd):
+    mk2(rd)
+    app, rep = split_client(rd)
+    r = rep.get(f"/run/{S}/{K1}/replay")
+    assert r.status_code == 200 and f'source="https://replay.example.com/runs/{S}/{K1}/{K1}.wacz"' in r.text
+    assert "wasm-unsafe-eval" in r.headers["content-security-policy"]
+    assert rep.get(f"/runs/{S}/{K1}/{K1}.wacz").status_code == 200
+    for p in (f"/run/{S}/{K2}/replay", f"/run/{S}/{K3}/replay", f"/run/{S}/nope/replay", f"/run/{S}/replay",
+              f"/run/{S}/a_b/replay", f"/runs/{S}/{K1}/{K1}.wacz.sha256"):
+        assert rep.get(p).status_code == 404, p
+    assert app.get(f"/run/{S}/{K1}/replay").status_code == 404
+    assert f'href="https://replay.example.com/run/{S}/{K1}/replay"' in app.get(f"/run/{S}").text
+
+
+def test_index_shows_storage_and_fixity(rd):
+    mk(rd, S)
+    t = client(rd).get("/").text
+    assert "free" in t and "No fixity check recorded yet." in t
+    (rd / "fixity.json").write_text(json.dumps({"time": "2026-12-20T03:00:00Z", "checked": 4, "ok": 3, "missing": 0,
+                                                "mismatched": 1, "bytes": 3 * 1024**4, "usage_pct": 12.5}))
+    t = client(rd).get("/").text
+    assert "Last fixity check 2026-12-20T03:00:00Z" in t and "3/4 ok, 0 missing, 1 mismatched" in t
+    assert "3.0 TB" in t and 'class="failed"' in t
+    st = runs.storage(rd)
+    assert st["fixity"]["good"] is False and st["used_pct"] is not None
+    (rd / "fixity.json").write_text(json.dumps({"checked": True, "missing": "x"}))
+    f = runs.storage(rd)["fixity"]
+    assert f["checked"] is None and f["missing"] is None and f["good"] is False
+    (rd / "fixity.json").unlink()
+    (rd / "fixity.json").symlink_to(rd / S / "status.json")
+    assert runs.storage(rd)["fixity"] is None

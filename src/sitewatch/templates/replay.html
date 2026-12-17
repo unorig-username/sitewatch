@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Replay {{ run.stamp }}</title>
+<title>Replay {{ title }}</title>
 <style>html,body{margin:0;height:100%}replay-web-page{display:block;height:100vh}</style>
 </head>
 <body>
-<replay-web-page source="{{ replay_base }}{{ run.wacz_url }}" replayBase="{{ replay_base }}/replay/"></replay-web-page>
+<replay-web-page source="{{ replay_base }}{{ source }}" replayBase="{{ replay_base }}/replay/"></replay-web-page>
 <script src="{{ replay_base }}/replay/ui.js"></script>
 </body>
 </html>

@@ -496,3 +496,27 @@ def test_cli_serve(monkeypatch, tmp_path):
     monkeypatch.delenv("FORM_SECRET")
     with pytest.raises(ValueError):
         cli.main(["serve", "--require-access-jwt"])
+
+
+def test_runs_reflect_captures(mcp, tmp_path):
+    from .test_web import K1, K2, mk2
+
+    mk2(tmp_path)
+    err, run = call(mcp, "get_run", {"stamp": S})
+    assert not err
+    c1, c2, c3 = run["captures"]
+    assert c1["key"] == K1 and c1["changed"] and c1["kept"] and c1["r2_ok"] is True and c1["wayback_ok"] == 1
+    assert c1["links"] == {"wacz": f"{APP}/runs/{S}/{K1}/{K1}.wacz", "wacz_sha256": f"{APP}/runs/{S}/{K1}/{K1}.wacz.sha256",
+                           "wacz_ots": f"{APP}/runs/{S}/{K1}/{K1}.wacz.ots", "replay": f"{REPLAY}/run/{S}/{K1}/replay"}
+    assert c2["key"] == K2 and c2["unchanged_since"] == "20261130T060000Z" and "links" not in c2
+    assert c2["r2_ok"] is None and c2["wayback_ok"] is None and c3["state"] == "failed"
+    assert "replay" not in run["links"]
+    err, listed = call(mcp, "list_runs")
+    assert listed[0]["captures"] == {"total": 3, "changed": 1, "kept": 1, "unchanged": 1, "failed": 1}
+
+
+def test_tool_descriptions_explain_tags(mcp):
+    tools = {t["name"]: t["description"] for t in rpc(mcp, "tools/list").json()["result"]["tools"]}
+    for tag in ("archive", "archive-site", "offsite", "wayback", "no-wayback", "every-6h", "manual"):
+        assert tag in tools["add_watch"], tag
+    assert "with its tags" in tools["archive_now"] and "Only changed captures are kept" in tools["archive_now"]

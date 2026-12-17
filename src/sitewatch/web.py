@@ -51,10 +51,11 @@ TYPES = {
     ".ots": "application/octet-stream",
 }
 # Paths that only the replay host may serve. Everything else belongs to the app host.
-REPLAY_ONLY = re.compile(r"/replay/.*|/run/[0-9]{8}T[0-9]{6}Z/replay", re.DOTALL)
+REPLAY_PAGE = r"/run/[0-9]{8}T[0-9]{6}Z(?:/[A-Za-z0-9-]{1,64})?/replay"
+REPLAY_ONLY = re.compile(r"/replay/.*|" + REPLAY_PAGE, re.DOTALL)
 # Paths the replay host serves: the table below is the whole host dispatch.
 REPLAY_HOST_OK = re.compile(
-    r"/replay/.*|/run/[0-9]{8}T[0-9]{6}Z/replay|/runs/[0-9]{8}T[0-9]{6}Z/.+\.wacz", re.DOTALL
+    r"/replay/.*|" + REPLAY_PAGE + r"|/runs/[0-9]{8}T[0-9]{6}Z/.+\.wacz", re.DOTALL
 )
 HOST_RULES = {
     "app": lambda path: not REPLAY_ONLY.fullmatch(path) and path != "/mcp",
@@ -182,6 +183,11 @@ def _serve_run_file(root: Path, rel: str) -> Path | None:
         runs.valid_stamp(parts[0]) and (name == "status.json" or name.endswith((".wacz", ".sha256", ".ots")))
     ):
         return None
+    # per-capture layout <stamp>/<key>/<key>.wacz[.sha256|.ots]: nothing else at that depth
+    if len(parts) == 3 and not (
+        runs.KEY_RE.fullmatch(parts[1]) and name in {f"{parts[1]}.wacz{x}" for x in ("", ".sha256", ".ots")}
+    ):
+        return None
     cur = root
     for p in parts:
         cur = cur / p
@@ -307,7 +313,7 @@ def create_app(
         more = shown[-1].stamp if len(names) > PAGE_SIZE else None
         started = request.query_params.get("started", "")
         return page(request, "index.html", {
-            "runs": shown, "more": more, "started": started if JOB_NAME.fullmatch(started) else None,
+            "runs": shown, "storage": runs.storage(settings.runs_dir), "more": more, "started": started if JOB_NAME.fullmatch(started) else None,
             "can_archive": user(request) is not None,
             "token": settings.form_token(user(request) or "dev", clock()),
         })
@@ -369,9 +375,15 @@ def create_app(
 
     def replay_page(request: Request) -> Response:
         run = runs.get(settings.runs_dir, request.path_params["stamp"])
-        if run is None or run.wacz_url is None:
+        key = request.path_params.get("key")
+        if run is not None and key is not None:
+            c = run.capture(key) if runs.KEY_RE.fullmatch(key) else None
+            src, title = (c["wacz_url"], f"{run.stamp} {key}") if c else (None, "")
+        else:
+            src, title = (run.wacz_url, run.stamp) if run is not None else (None, "")
+        if src is None:
             return PlainTextResponse("not found", status_code=404)
-        return page(request, "replay.html", {"run": run})
+        return page(request, "replay.html", {"source": src, "title": title})
 
     def run_file(request: Request) -> Response:
         f = _serve_run_file(settings.runs_dir, request.path_params["path"])
@@ -396,6 +408,7 @@ def create_app(
             Route("/", index),
             Route("/run/{stamp}", run_page),
             Route("/run/{stamp}/replay", replay_page),
+            Route("/run/{stamp}/{key}/replay", replay_page),
             Route("/runs/{path:path}", run_file),
             Route("/archive", archive, methods=["POST"]),
             Mount("/replay", StaticFiles(directory=HERE / "static/replay")),

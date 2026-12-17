@@ -13,22 +13,33 @@
 {% else %}
 <p class="card mut">Archive now is disabled: it needs Cloudflare Access (REQUIRE_ACCESS_JWT=1) or a local dev server.</p>
 {% endif %}
+{% set sg = storage %}{% set fx = sg.fixity %}
+<p class="card"><strong>Storage</strong>: {{ sg.free }} free, {{ sg.used }} used of {{ sg.total }}{% if sg.used_pct is not none %} ({{ sg.used_pct }}% used){% endif %}.
+{% if fx %}<br>Last fixity check {{ fx.time or "?" }}: <span class="{{ "ok" if fx.good else "failed" }}">{{ fx.ok if fx.ok is not none else "?" }}/{{ fx.checked if fx.checked is not none else "?" }} ok, {{ fx.missing if fx.missing is not none else "?" }} missing, {{ fx.mismatched if fx.mismatched is not none else "?" }} mismatched</span>; kept captures use {{ fx.bytes }}.
+{% else %}<br><span class="mut">No fixity check recorded yet.</span>{% endif %}</p>
 <table>
-<thead><tr><th>Run (UTC)</th><th>State</th><th>Crawled</th><th>Wayback</th><th class="wide">WACZ</th><th class="wide">SHA-256</th><th>OTS</th></tr></thead>
+<thead><tr><th>Run (UTC)</th><th>State</th><th>Captures</th><th>Crawled</th><th>Wayback</th><th class="wide">WACZ</th><th class="wide">SHA-256</th><th>OTS</th></tr></thead>
 <tbody>
 {% for r in runs %}
 <tr>
   <td><a href="{{ base }}/run/{{ r.stamp }}">{{ r.when }}</a>{% if r.on_demand %} <span class="mut">(on demand)</span>{% endif %}</td>
   <td><span class="badge {{ r.state }}">{{ r.state }}</span></td>
-  {% set c = r.crawled %}{% set w = r.wayback %}
+  {% set c = r.crawled %}{% set w = r.wayback %}{% set n = r.counts %}
+  <td>{% if r.v2 %}{{ n.changed }} changed, {{ n.kept }} kept of {{ n.total }}{% else %}<span class="mut">single</span>{% endif %}</td>
   <td>{{ c[0] }}/{{ c[1] }}</td>
   <td>{{ w[0] }}/{{ w[1] }}{% if r.wb_any_existing %} <span class="mut" title="includes existing captures">*</span>{% endif %}</td>
+  {% if r.v2 %}
+  <td class="wide">{{ r.kept_size }}</td>
+  <td class="wide mut">per capture</td>
+  <td class="mut">per capture</td>
+  {% else %}
   <td class="wide">{{ r.wacz.size }}</td>
   <td class="wide mono" title="{{ r.wacz.sha256 }}">{{ r.wacz.sha256[:12] }}</td>
   <td>{{ r.wacz.ots_state }}</td>
+  {% endif %}
 </tr>
 {% else %}
-<tr><td colspan="7" class="mut">No runs yet.</td></tr>
+<tr><td colspan="8" class="mut">No runs yet.</td></tr>
 {% endfor %}
 </tbody>
 </table>

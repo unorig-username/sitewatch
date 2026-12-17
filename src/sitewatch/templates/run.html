@@ -6,23 +6,52 @@
 <h1>{{ run.when }} <span class="badge {{ run.state }}">{{ run.state }}</span>{% if run.on_demand %} <span class="mut">(on demand)</span>{% endif %}</h1>
 <table>
 <tr><th>Run</th><td class="mono">{{ run.stamp }}</td></tr>
+{% if run.v2 %}{% set n = run.counts %}
+<tr><th>Captures</th><td>{{ n.changed }} changed, {{ n.kept }} kept, {{ n.unchanged }} unchanged, {{ n.failed }} failed, of {{ n.total }}</td></tr>
+{% endif %}
 <tr><th>Crawled</th><td>{{ c[0] }}/{{ c[1] }}</td></tr>
 <tr><th>Wayback</th><td>{{ wb[0] }}/{{ wb[1] }}</td></tr>
+{% if not run.v2 %}
 <tr><th>WACZ size</th><td>{{ w.size }}</td></tr>
 <tr><th>SHA-256</th><td class="mono" title="{{ w.sha256 }}">{{ w.sha256 or "none" }}</td></tr>
 <tr><th>OpenTimestamps</th><td>{{ w.ots_state }}{% if w.restamped %} (restamped){% endif %}</td></tr>
+{% endif %}
 {% for k, v in run.extras %}<tr><th>{{ k }}</th><td>{{ v }}</td></tr>
 {% endfor %}
 {% if run.r2 %}<tr><th>R2</th><td>{{ "skipped" if run.r2.skipped else "ok" if run.r2.ok else "not ok" }}{% if run.r2.reason %} ({{ run.r2.reason }}){% endif %}{% if run.r2.error %}: {{ run.r2.error }}{% endif %}
 {% for n, st in run.r2.files %}<br><span class="mono">{{ n }}</span>: {{ st }}{% endfor %}</td></tr>{% endif %}
 </table>
 
+{% if run.v2 %}
+<h2>Captures</h2>
+<table>
+<thead><tr><th>Capture</th><th>State</th><th>Change</th><th class="wide">Size</th><th>R2</th><th>Wayback</th><th>Files</th></tr></thead>
+<tbody>
+{% for cp in run.captures %}{% set cw = cp.wacz %}
+<tr>
+  <td>{% if cp.title %}{{ cp.title }}<br>{% endif %}<span class="mono">{{ cp.url }}</span><br><span class="mut mono">{{ cp.key }}</span></td>
+  <td><span class="badge {{ cp.state }}">{{ cp.state }}</span>{% if cp.error %}<br><span class="mut">{{ cp.error }}</span>{% endif %}</td>
+  <td>{% if cp.unchanged_since %}unchanged since <a href="{{ base }}/run/{{ cp.unchanged_since }}">{{ cp.unchanged_since_when }}</a>{% elif cp.changed %}changed{% else %}<span class="mut">unknown</span>{% endif %}</td>
+  <td class="wide">{% if cp.kept %}{{ cw.size }}{% else %}<span class="mut">not kept</span>{% endif %}</td>
+  <td>{% if not cp.r2 %}<span class="mut">none</span>{% elif cp.r2.skipped %}<span class="mut">{{ "skipped" if cp.offsite else "not opted in" }}</span>{% else %}{{ "ok" if cp.r2.ok else "not ok" }}{% if cp.r2.error %}: {{ cp.r2.error }}{% endif %}{% endif %}</td>
+  <td>{% if cp.wb_opted %}{{ cp.wayback[0] }}/{{ cp.wayback[1] }}{% else %}<span class="mut">not opted in</span>{% endif %}</td>
+  <td>{% if cp.wacz_url %}<a href="{{ base }}{{ cp.wacz_url }}">WACZ</a>, <a href="{{ base }}{{ cp.wacz_url }}.sha256">sha256</a>{% if cw.ots %}, <a href="{{ base }}{{ cp.wacz_url }}.ots">ots</a> ({{ cw.ots_state }}){% endif %}
+    <br><a href="{{ replay_base }}{{ cp.replay }}" target="_blank" rel="noopener noreferrer">replay</a>{% else %}<span class="mut">none</span>{% endif %}</td>
+</tr>
+{% else %}
+<tr><td colspan="7" class="mut">No captures recorded.</td></tr>
+{% endfor %}
+</tbody>
+</table>
+{% endif %}
+
 <h2>Pages</h2>
 <table>
-<thead><tr><th>URL</th><th>Crawled</th><th>Wayback</th></tr></thead>
+<thead><tr>{% if run.v2 %}<th class="wide">Capture</th>{% endif %}<th>URL</th><th>Crawled</th><th>Wayback</th></tr></thead>
 <tbody>
 {% for p in run.pages %}
 <tr>
+  {% if run.v2 %}<td class="wide mono mut">{{ p.key }}</td>{% endif %}
   <td class="mono">{{ p.url }}</td>
   <td>{{ "yes" if p.crawled else "no" }}</td>
   <td>{{ p.wb_status }}{% if p.wb_existing %} (existing capture){% endif %}
@@ -30,16 +59,16 @@
     {% if p.wb_message %}<br><span class="mut">{{ p.wb_message }}</span>{% endif %}</td>
 </tr>
 {% else %}
-<tr><td colspan="3" class="mut">No pages recorded.</td></tr>
+<tr><td colspan="4" class="mut">No pages recorded.</td></tr>
 {% endfor %}
-{% if run.pages_more %}<tr><td colspan="3" class="mut">{{ run.pages_more }} more not shown</td></tr>{% endif %}
+{% if run.pages_more %}<tr><td colspan="4" class="mut">{{ run.pages_more }} more not shown</td></tr>{% endif %}
 </tbody>
 </table>
 
 <h2>Downloads</h2>
 {% set u = run.wacz_url %}
 <ul>
-{% if u %}
+{% if u and not run.v2 %}
 <li><a href="{{ base }}{{ u }}">WACZ</a> ({{ w.size }})</li>
 <li><a href="{{ base }}{{ u }}.sha256">WACZ.sha256</a></li>
 {% if w.ots %}<li><a href="{{ base }}{{ u }}.ots">WACZ.ots</a></li>{% endif %}
@@ -49,12 +78,12 @@
 
 <div class="card">
 <strong>How to verify</strong>
-<pre class="mono">sha256sum -c {{ run.stamp }}.wacz.sha256
-ots verify {{ run.stamp }}.wacz.ots</pre>
-Download the WACZ, its .sha256 and its .ots into one folder first. The proof is anchored in Bitcoin once the state is "complete".
+<pre class="mono">sha256sum -c {% if run.v2 %}KEY{% else %}{{ run.stamp }}{% endif %}.wacz.sha256
+ots verify {% if run.v2 %}KEY{% else %}{{ run.stamp }}{% endif %}.wacz.ots</pre>
+Download the WACZ, its .sha256 and its .ots into one folder first{% if run.v2 %}, with KEY the capture key shown above{% endif %}. The proof is anchored in Bitcoin once the state is "complete".
 </div>
 
-{% if u %}
+{% if u and not run.v2 %}
 <h2>Replay</h2>
 <p><a href="{{ replay_base }}/run/{{ run.stamp }}/replay" target="_blank" rel="noopener noreferrer">Open replay in a new tab</a></p>
 {% endif %}

@@ -1,5 +1,6 @@
 import json
 import re
+import shutil
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -11,6 +12,9 @@ STATUS_CAP = 256 * 1024
 PAGES_CAP = 500
 R2_FILES_CAP = 50
 _STATES = {"ok", "partial", "failed", "empty"}
+_CAPTURE_STATES = {"ok", "partial", "failed", "unchanged", "sealing"}
+CAPTURES_CAP = 500
+KEY_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 
 
 def valid_stamp(s: str) -> bool:
@@ -29,8 +33,8 @@ def human(n) -> str:
     if not isinstance(n, int) or isinstance(n, bool) or n < 0:
         return "?"
     x = float(n)
-    for unit in ("B", "KB", "MB", "GB"):
-        if x < 1024 or unit == "GB":
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if x < 1024 or unit == "TB":
             return f"{int(x)} B" if unit == "B" else f"{x:.1f} {unit}"
         x /= 1024
     return "?"
@@ -41,6 +45,38 @@ def _http(u) -> str | None:
     return u if u.startswith(("https://", "http://")) else None
 
 
+def _int(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _when(stamp: str) -> str:
+    try:
+        return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%d %H:%M UTC")
+    except ValueError:
+        return stamp
+
+
+def _wacz(w) -> dict:
+    w = _d(w)
+    return {
+        "path": _s(w.get("path")),
+        "size": human(w.get("bytes")),
+        "sha256": _s(w.get("sha256"), 64),
+        "ots": _s(w.get("ots")),
+        "ots_state": _s(w.get("ots_state")) or "none",
+        "restamped": w.get("restamped") is True,
+    }
+
+
+def _r2(r, reason="") -> dict | None:
+    if not isinstance(r, dict):
+        return None
+    files = _d(r.get("files"))
+    return {"ok": r.get("ok") is True, "skipped": r.get("skipped") is True, "reason": _s(reason),
+            "error": _s(r.get("error")),
+            "files": [(_s(k, 200), _s(v, 50)) for k, v in list(files.items())[:R2_FILES_CAP]]}
+
+
 @dataclass
 class RunStatus:
     stamp: str
@@ -49,32 +85,41 @@ class RunStatus:
 
     @property
     def when(self) -> str:
-        try:
-            return datetime.strptime(self.stamp, "%Y%m%dT%H%M%SZ").strftime("%Y-%m-%d %H:%M UTC")
-        except ValueError:
-            return self.stamp
+        return _when(self.stamp)
 
     @property
     def on_demand(self) -> bool:
         return self.raw.get("on_demand") is True
 
     @property
+    def v2(self) -> bool:
+        return self.raw.get("version") == 2
+
+    @property
     def wacz(self) -> dict:
-        w = _d(self.raw.get("wacz"))
-        return {
-            "path": _s(w.get("path")),
-            "size": human(w.get("bytes")),
-            "sha256": _s(w.get("sha256"), 64),
-            "ots": _s(w.get("ots")),
-            "ots_state": _s(w.get("ots_state")) or "none",
-            "restamped": w.get("restamped") is True,
-        }
+        return _wacz(self.raw.get("wacz"))
+
+    def _raw_pages(self):
+        """(capture key, page) of every recorded page: a v2 run's pages live inside its captures."""
+        if not self.v2:
+            pages = self.raw.get("pages")
+            yield from (("", p) for p in (pages if isinstance(pages, list) else []))
+            return
+        for c in self._raw_captures:
+            k = c.get("key") if isinstance(c.get("key"), str) and KEY_RE.fullmatch(c["key"]) else ""
+            pages = c.get("pages")
+            yield from ((k, p) for p in (pages if isinstance(pages, list) else []))
+
+    @cached_property
+    def _raw_captures(self) -> list[dict]:
+        cs = self.raw.get("captures") if self.v2 else None
+        return [_d(c) for c in cs[:CAPTURES_CAP]] if isinstance(cs, list) else []
 
     @cached_property
     def _summary(self) -> tuple[list[dict], int, int, int, bool]:
         """One pass: (first PAGES_CAP display rows, total, crawled, wayback ok, any existing)."""
         shown, total, crawled, wb_ok, existing = [], 0, 0, 0, False
-        for p in self.raw.get("pages") if isinstance(self.raw.get("pages"), list) else []:
+        for key, p in self._raw_pages():
             p = _d(p)
             wb = _d(p.get("wayback"))
             total += 1
@@ -83,6 +128,7 @@ class RunStatus:
             existing = existing or wb.get("existing") is True
             if len(shown) < PAGES_CAP:
                 shown.append({
+                    "key": key,
                     "url": _s(p.get("url")),
                     "crawled": p.get("crawled") is True,
                     "wb_status": _s(wb.get("status")) or "unknown",
@@ -118,13 +164,7 @@ class RunStatus:
 
     @property
     def r2(self) -> dict | None:
-        r = self.raw.get("r2")
-        if not isinstance(r, dict):
-            return None
-        files = _d(r.get("files"))
-        return {"ok": r.get("ok") is True, "skipped": r.get("skipped") is True, "reason": _s(self.raw.get("r2_reason")),
-                "error": _s(r.get("error")),
-                "files": [(_s(k, 200), _s(v, 50)) for k, v in list(files.items())[:R2_FILES_CAP]]}
+        return _r2(self.raw.get("r2"), self.raw.get("r2_reason"))
 
     @property
     def wacz_url(self) -> str | None:
@@ -133,6 +173,45 @@ class RunStatus:
         if not p.endswith(".wacz") or any(seg in ("", ".", "..") for seg in p.split("/")):
             return None
         return f"/runs/{self.stamp}/{quote(p, safe='/')}"
+
+    @cached_property
+    def captures(self) -> list[dict]:
+        """Display rows of a v2 run's captures; empty for a v1 run."""
+        out = []
+        for c in self._raw_captures:
+            key = c.get("key") if isinstance(c.get("key"), str) and KEY_RE.fullmatch(c["key"]) else ""
+            w = _wacz(c.get("wacz"))
+            pages = [_d(p) for p in c.get("pages")] if isinstance(c.get("pages"), list) else []
+            since = _s(c.get("unchanged_since"), 20)
+            kept = c.get("kept") is True
+            # only the per-capture layout <key>/<key>.wacz is served, never a path status.json makes up
+            url = f"/runs/{self.stamp}/{key}/{key}.wacz" if key and kept and w["path"] == f"{key}/{key}.wacz" else None
+            state = c.get("state")
+            out.append({
+                "key": key, "title": _s(c.get("title"), 200), "url": _s(c.get("url")),
+                "state": state if state in _CAPTURE_STATES else "unknown",
+                "changed": c.get("changed") is True, "kept": kept,
+                "unchanged_since": since if valid_stamp(since) else "",
+                "unchanged_since_when": _when(since) if valid_stamp(since) else "",
+                "offsite": c.get("offsite") is True, "wb_opted": c.get("wayback") is True,
+                "wacz": w, "r2": _r2(c.get("r2")), "error": _s(c.get("error")),
+                "wayback": (sum(_d(p.get("wayback")).get("status") == "success" for p in pages), len(pages)),
+                "wacz_url": url, "replay": f"/run/{self.stamp}/{key}/replay" if url else None,
+            })
+        return out
+
+    @property
+    def counts(self) -> dict[str, int]:
+        cs = self.captures
+        return {"total": len(cs), "changed": sum(c["changed"] for c in cs), "kept": sum(c["kept"] for c in cs),
+                "unchanged": sum(c["state"] == "unchanged" for c in cs), "failed": sum(c["state"] == "failed" for c in cs)}
+
+    @property
+    def kept_size(self) -> str:
+        return human(sum(_int(_d(c.get("wacz")).get("bytes")) or 0 for c in self._raw_captures if c.get("kept") is True))
+
+    def capture(self, key: str) -> dict | None:
+        return next((c for c in self.captures if key and c["key"] == key), None)
 
 
 def _load(p: Path, cap: int = STATUS_CAP):
@@ -177,7 +256,6 @@ def get(runs_dir: Path, stamp: str) -> RunStatus | None:
     return read(d)
 
 
-KEY_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
 MANIFEST_CAP = 2 * 1024 * 1024
 
 
@@ -218,3 +296,24 @@ def history(runs_dir: Path, before: str | None = None) -> History:
                 if isinstance(_d(t).get("url"), str):
                     h.v1_attempts.setdefault(t["url"], stamp)
     return h
+
+
+def storage(runs_dir: Path) -> dict:
+    """Free and used space of the runs volume, and the last fixity result (RUNS_DIR/fixity.json) if any."""
+    out: dict = {"total": "?", "used": "?", "free": "?", "used_pct": None, "fixity": None}
+    try:
+        u = shutil.disk_usage(runs_dir)
+        out.update(total=human(u.total), used=human(u.used), free=human(u.free),
+                   used_pct=round(100 * u.used / u.total, 1) if u.total else None)
+    except OSError:
+        pass
+    f = _load(runs_dir / "fixity.json")
+    if isinstance(f, dict):
+        n = {k: _int(f.get(k)) for k in ("checked", "ok", "missing", "mismatched")}
+        pct = f.get("usage_pct")
+        out["fixity"] = n | {
+            "time": _s(f.get("time"), 40), "bytes": human(f.get("bytes")),
+            "usage_pct": pct if isinstance(pct, (int, float)) and not isinstance(pct, bool) else None,
+            "good": n["checked"] is not None and n["missing"] == 0 and n["mismatched"] == 0,
+        }
+    return out

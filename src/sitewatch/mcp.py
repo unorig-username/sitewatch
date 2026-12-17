@@ -96,6 +96,19 @@ def build(settings, launcher: jobs.Launcher, user: Callable[[Request], str | Non
             out["replay"] = f"{replay_base}/run/{s}/replay"
         return out
 
+    def captures(run: runs.RunStatus) -> list[dict]:
+        out = []
+        for c in run.captures:
+            d = {k: c[k] for k in ("key", "state", "changed", "kept", "unchanged_since", "offsite")}
+            d |= {"untrusted_title": c["title"], "url": c["url"], "size": c["wacz"]["size"] if c["kept"] else None,
+                  "r2_ok": None if c["r2"] is None or c["r2"]["skipped"] else c["r2"]["ok"],
+                  "wayback_ok": c["wayback"][0] if c["wb_opted"] else None}
+            if u := c["wacz_url"]:
+                d["links"] = {"wacz": base + u, "wacz_sha256": f"{base}{u}.sha256",
+                              "replay": replay_base + c["replay"]} | ({"wacz_ots": f"{base}{u}.ots"} if c["wacz"]["ots"] else {})
+            out.append(d)
+        return out
+
     def tool(annotations: ToolAnnotations, description: str):
         return server.tool(annotations=annotations, description=description + UNTRUSTED)
 
@@ -136,8 +149,12 @@ def build(settings, launcher: jobs.Launcher, user: Callable[[Request], str | Non
                 "untrusted_diff": raw[start:end].decode(errors="replace"), "truncated": more or cut,
                 "next_offset": end if more else None}
 
-    @tool(WRITE, "Start watching a public https URL. Tags must already exist in changedetection (archive: "
-                 "archived daily; archive-site: the whole host); none are created. Returns the new watch UUID.")
+    @tool(WRITE, "Start watching a public https URL. Tags must already exist in changedetection; none are created. "
+                 "Archive tags: archive (capture this page) or archive-site (the whole host), one is needed to be "
+                 "captured; offsite (changed captures also go to off-site storage); wayback (changed captures go to "
+                 "the Wayback Machine); no-wayback (never send this host to the Wayback Machine, wins over everything); "
+                 "every-6h (captured every 6 hours) or manual (only on request; wins over every-6h), else weekly. "
+                 "Returns the new watch UUID.")
     def add_watch(ctx: Context, url: str, tags: list[str] = ["archive"]) -> str:  # noqa: B006  never mutated
         email = who(ctx)
         if len(tags) > MAX_TAGS or not all(TAG.fullmatch(t) for t in tags):
@@ -160,26 +177,33 @@ def build(settings, launcher: jobs.Launcher, user: Callable[[Request], str | Non
         except jobs.RateLimited as e:
             raise ToolError(str(e)) from None
 
-    @tool(WEB, "Recent archive runs, newest first (limit 1 to 200), with links to their status pages.")
+    @tool(WEB, "Recent archive runs, newest first (limit 1 to 200), with links to their status pages. Newer runs "
+               "have captures: counts of total, changed, kept, unchanged and failed captures.")
     def list_runs(limit: int = 30) -> list[dict]:
         out = []
         for r in runs.load(settings.runs_dir, max(1, min(200, limit))):
             (crawled, total), (wb_ok, _) = r.crawled, r.wayback
             out.append({"stamp": r.stamp, "state": r.state, "when": r.when, "on_demand": r.on_demand,
-                        "pages": total, "crawled": crawled, "wayback_ok": wb_ok, "links": links(r)})
+                        "pages": total, "crawled": crawled, "wayback_ok": wb_ok,
+                        "captures": r.counts if r.v2 else None, "links": links(r)})
         return out
 
-    @tool(WEB, "One archive run: links to its files, replay and status page, and its status.json "
+    @tool(WEB, "One archive run: links to its status page, its captures (changed or unchanged since an earlier "
+                "run, R2 and Wayback results, and file and replay links for each kept capture), and its status.json "
                 "(untrusted_status_json, holds page URLs and Wayback messages).")
     def get_run(stamp: str) -> dict:
         run = runs.get(settings.runs_dir, stamp)
         if run is None:
             raise ToolError("no such run")
         return {"stamp": run.stamp, "state": run.state, "when": run.when, "links": links(run),
-                "untrusted_status_json": run.raw}
+                "captures": captures(run), "untrusted_status_json": run.raw}
 
-    @tool(WRITE, "Archive now: crawl, seal and submit to the Wayback Machine. With no urls, every watch tagged "
-                 "archive. Limited to one start every two minutes; returns the Job name for run_status.")
+    @tool(WRITE, "Archive now: crawl and seal, whatever the schedule. A URL that matches a watch is captured as "
+                 "that watch, with its tags; any other URL is kept locally and sent to the Wayback "
+                 "Machine (never off-site, and never to a no-wayback host). With no urls, every watch tagged archive "
+                 "or archive-site, manual ones included. Only changed captures are kept; an unchanged one is recorded "
+                 "as unchanged since the last kept capture. Limited to one start every two minutes; returns the Job "
+                 "name for run_status.")
     def archive_now(ctx: Context, urls: list[str] | None = None) -> dict:
         email = who(ctx)
         try:
