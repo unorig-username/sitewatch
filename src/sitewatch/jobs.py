@@ -127,7 +127,7 @@ def create_archive_job(urls: list[str] | None, batch: k8s.BatchV1Api, ns: str = 
     cj = batch.read_namespaced_cron_job(cronjob, ns)
     tmpl = cj.spec.job_template
     name = f"{cronjob}-manual-{(now or datetime.now(UTC)).astimezone(UTC):%Y%m%d%H%M%S}"
-    env = {"ARCHIVE_URLS": ",".join(urls)} if urls else {}
+    env = {"ARCHIVE_URLS": ",".join(urls)} if urls else {"ARCHIVE_ALL": "1"}
     env["WAYBACK_FORCE"] = "1"
     pod = tmpl.spec.template.spec
     _set_env(_one(pod.init_containers, "plan"), env)

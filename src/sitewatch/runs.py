@@ -135,19 +135,21 @@ class RunStatus:
         return f"/runs/{self.stamp}/{quote(p, safe='/')}"
 
 
+def _load(p: Path, cap: int = STATUS_CAP):
+    """Parsed JSON of a small regular file; None when missing, a symlink, too big or not JSON."""
+    try:
+        if p.is_symlink():
+            return None
+        with p.open("rb") as fh:
+            raw = fh.read(cap + 1)
+        return json.loads(raw) if len(raw) <= cap else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def read(run_dir: Path) -> RunStatus:
     st = RunStatus(run_dir.name)
-    try:
-        sp = run_dir / "status.json"
-        if sp.is_symlink():
-            return st
-        with sp.open("rb") as fh:
-            raw = fh.read(STATUS_CAP + 1)
-        if len(raw) > STATUS_CAP:
-            return st
-        data = json.loads(raw)
-    except (OSError, ValueError, RecursionError):
-        return st
+    data = _load(run_dir / "status.json")
     if isinstance(data, dict):
         st.raw = data
         s = data.get("state")
@@ -173,3 +175,45 @@ def get(runs_dir: Path, stamp: str) -> RunStatus | None:
     if not valid_stamp(stamp) or d.is_symlink() or not d.is_dir():
         return None
     return read(d)
+
+
+KEY_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+MANIFEST_CAP = 2 * 1024 * 1024
+
+
+@dataclass
+class History:
+    """What earlier runs say about each capture key. Stamps sort in time order."""
+
+    attempts: dict[str, str] = field(default_factory=dict)  # key -> stamp of its last attempt (status v2)
+    v1_attempts: dict[str, str] = field(default_factory=dict)  # url -> stamp of the last v1 run listing it
+    kept: dict[str, dict] = field(default_factory=dict)  # key -> {"stamp", "fingerprint"} of its last kept capture
+
+    def last_attempt(self, key: str, url: str) -> str | None:
+        return max((s for s in (self.attempts.get(key), self.v1_attempts.get(url)) if s), default=None)
+
+
+def history(runs_dir: Path, before: str | None = None) -> History:
+    """From each run older than before: status.json version 2 captures (attempted true counts as an attempt;
+    kept true with a str fingerprint is the last kept capture), or for a v1 run every target url of its
+    manifest.json as an attempt."""
+    h = History()
+    for stamp in stamps(runs_dir, before):  # newest first, so setdefault keeps the latest
+        st = _load(runs_dir / stamp / "status.json")
+        if isinstance(st, dict) and st.get("version") == 2:
+            for c in st.get("captures") if isinstance(st.get("captures"), list) else []:
+                c = _d(c)
+                k = c.get("key")
+                if not isinstance(k, str) or not KEY_RE.fullmatch(k):
+                    continue
+                if c.get("attempted") is True:
+                    h.attempts.setdefault(k, stamp)
+                if c.get("kept") is True and isinstance(c.get("fingerprint"), str):
+                    h.kept.setdefault(k, {"stamp": stamp, "fingerprint": c["fingerprint"]})
+            continue
+        m = _load(runs_dir / stamp / "manifest.json", MANIFEST_CAP)
+        if isinstance(m, dict) and m.get("version") is None:
+            for t in m.get("targets") if isinstance(m.get("targets"), list) else []:
+                if isinstance(_d(t).get("url"), str):
+                    h.v1_attempts.setdefault(t["url"], stamp)
+    return h

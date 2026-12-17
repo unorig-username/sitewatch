@@ -89,7 +89,9 @@ def test_create_job_without_urls_has_no_archive_urls():
     b = FakeBatch()
     create_archive_job(None, b, now=NOW)
     seal = by_name(b.created[0][1].spec.template.spec.containers, "seal")
-    assert {x.name: x.value for x in seal.env} == {"WAYBACK_FORCE": "1"}
+    assert {x.name: x.value for x in seal.env} == {"ARCHIVE_ALL": "1", "WAYBACK_FORCE": "1"}
+    plan = by_name(b.created[0][1].spec.template.spec.init_containers, "plan")
+    assert {x.name: x.value for x in plan.env}["ARCHIVE_ALL"] == "1"
 
 
 @pytest.mark.parametrize("urls", [

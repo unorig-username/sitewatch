@@ -7,7 +7,8 @@ from sitewatch.internal import create_internal_app
 from sitewatch.web import Settings, create_app
 
 TOKEN = "t" * 32
-T = [Target("https://example.com/a", "page", "u1", "A"), Target("https://example.org/", "host", None, "")]
+T = [Target("https://example.com/a", "page", "u1", "A", wayback=True, key="u1", offsite=True, schedule="6h"),
+     Target("https://example.org/", "host", None, "", key="u-0123456789abcdef")]
 
 
 class FakeCD:
@@ -32,8 +33,10 @@ def test_targets_with_token():
     r = client().get("/internal/targets", headers={"X-Internal-Token": TOKEN})
     assert r.status_code == 200
     assert r.json() == {"targets": [
-        {"url": "https://example.com/a", "scope": "page", "uuid": "u1", "title": "A", "last_changed": None, "wayback": True},
-        {"url": "https://example.org/", "scope": "host", "uuid": None, "title": "", "last_changed": None, "wayback": True},
+        {"url": "https://example.com/a", "scope": "page", "uuid": "u1", "title": "A", "last_changed": None, "wayback": True,
+         "key": "u1", "offsite": True, "schedule": "6h"},
+        {"url": "https://example.org/", "scope": "host", "uuid": None, "title": "", "last_changed": None, "wayback": False,
+         "key": "u-0123456789abcdef", "offsite": False, "schedule": "weekly"},
     ], "no_wayback": ["example.net"]}
     assert r.headers["x-content-type-options"] == "nosniff" and "no-store" in r.headers["cache-control"]
 

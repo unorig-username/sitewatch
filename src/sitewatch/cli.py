@@ -2,12 +2,19 @@ import argparse
 import asyncio
 import os
 import sys
+import time
 from pathlib import Path
 
 import httpx
 
 from sitewatch.cd import CDClient, Target
-from sitewatch.plan import check_targets, fetch_targets, run_plan, targets_from_env
+from sitewatch.plan import (
+    check_targets,
+    due_captures,
+    fetch_targets,
+    run_plan,
+    targets_from_env,
+)
 from sitewatch.runctx import resolve_run_dir
 from sitewatch.seal import SealConfig, seal
 
@@ -24,21 +31,26 @@ def _plan(args: argparse.Namespace) -> int:
         cd = CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"])
         return check_targets(cd.archive_targets()), cd.no_wayback_hosts()
 
+    archive_all = os.environ.get("ARCHIVE_ALL") == "1"
     no_wayback = None
     try:
         if override.strip():
-            targets = targets_from_env(override)
+            watches: list[Target] = []
             try:  # typed URLs on a no-wayback watch's host must stay off Wayback too
-                no_wayback = tagged()[1]
+                watches, no_wayback = tagged()
             except Exception as e:  # noqa: BLE001, unknown list: seal then submits nothing to Wayback
-                print(f"sitewatch: no-wayback list unavailable, Wayback off for this run: {e}", file=sys.stderr)
+                print(f"sitewatch: targets unavailable, typed URLs are ad-hoc and Wayback is off: {e}",
+                      file=sys.stderr)
+            targets = targets_from_env(override, watches)
         else:
             targets, no_wayback = tagged()
+            if not archive_all:
+                targets = due_captures(targets, run_dir.parent, time.time(), before=run_dir.name)
     except (ValueError, httpx.HTTPError) as e:
         sys.exit(f"sitewatch: {e}")
-    n = run_plan(run_dir, targets, on_demand=bool(override.strip()),
+    n = run_plan(run_dir, targets, on_demand=bool(override.strip()) or archive_all,
                  work_dir=Path(os.environ.get("WORK_DIR") or "/work"), no_wayback=no_wayback)
-    print(f"planned {n} target(s) in {run_dir}")
+    print(f"planned {n} capture(s) in {run_dir}")
     return 0
 
 

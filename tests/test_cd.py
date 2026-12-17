@@ -29,10 +29,25 @@ def test_archive_targets_merges_tags(client):
         }[req.url.params["tag"]],
     )
     assert client.archive_targets() == [
-        Target("https://example.com", "host", "u2", ""),
-        Target("https://example.com/a", "page", "u1", "", wayback=False),
+        Target("https://example.com", "host", "u2", "", key="u2"),
+        Target("https://example.com/a", "page", "u1", "", key="u1"),
     ]
     assert route.calls[0].request.headers["x-api-key"] == "key"
+    assert {c.request.url.params["tag"] for c in route.calls} == {"archive", "archive-site", "no-wayback"}
+
+
+@respx.mock
+def test_archive_targets_reads_opt_in_and_schedule_tags(client):
+    names = ("no-wayback", "offsite", "wayback", "every-6h", "manual")
+    respx.get(f"{BASE}/api/v1/tags").respond(200, json={n: {"uuid": n, "title": n} for n in names})
+    a, b, c = (watch(u, f"https://example.{u}/") for u in ("com", "org", "net"))
+    tagged = {"archive": {"com": a, "org": b, "net": c}, "archive-site": {}, "no-wayback": {"net": c},
+              "offsite": {"com": a}, "wayback": {"com": a, "net": c}, "every-6h": {"com": a, "org": b},
+              "manual": {"org": b}}
+    respx.get(f"{BASE}/api/v1/watch").side_effect = lambda req: httpx.Response(200, json=tagged[req.url.params["tag"]])
+    got = {t.key: (t.offsite, t.wayback, t.schedule) for t in client.archive_targets()}
+    # manual wins over every-6h; no-wayback wins over wayback
+    assert got == {"com": (True, True, "6h"), "org": (False, False, "manual"), "net": (False, False, "weekly")}
 
 
 @respx.mock
@@ -130,11 +145,11 @@ def test_archive_targets_last_changed_out_of_range_is_none():
         def tag_index(self):
             return {"no-wayback": "t9"}
 
-        def watches(self, tag=None):
+        def watch_index(self, tag=None):
             if tag != "archive":
-                return []
-            return [{"url": f"https://example.com/{i}", "last_changed": v}
-                    for i, v in enumerate([5, True, 1.5, -1, MAX_EPOCH + 1, 1700000000_000, None])]
+                return {}
+            return {f"k{i}": {"url": f"https://example.com/{i}", "last_changed": v}
+                    for i, v in enumerate([5, True, 1.5, -1, MAX_EPOCH + 1, 1700000000_000, None])}
 
     got = [t.last_changed for t in C("http://cd", "k").archive_targets()]
     assert got == [5, None, None, None, None, None, None]

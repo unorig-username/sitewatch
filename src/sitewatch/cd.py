@@ -1,3 +1,4 @@
+import hashlib
 from dataclasses import dataclass
 from typing import Literal
 from urllib.parse import urlsplit
@@ -21,6 +22,11 @@ def _norm(url: str) -> tuple[str, str, str, str]:
     return u.scheme.lower(), u.netloc.lower(), u.path.rstrip("/"), u.query
 
 
+def target_key(uuid: str | None, url: str) -> str:
+    """Capture key: the watch uuid, or for a typed URL that is no watch "u-" + 16 hex of its sha256."""
+    return uuid or "u-" + hashlib.sha256(url.encode()).hexdigest()[:16]
+
+
 MAX_EPOCH = 4102444800  # 2100-01-01, anything later is not a real change time
 
 
@@ -31,7 +37,10 @@ class Target:
     uuid: str | None
     title: str
     last_changed: int | None = None  # changedetection epoch seconds
-    wayback: bool = True  # False: tagged no-wayback, never submitted to web.archive.org
+    wayback: bool = False  # opt-in (wayback tag or an explicit request); seal still applies no-wayback
+    key: str = ""  # capture key: watch uuid, or "u-" + sha256 prefix for a typed URL (plan.target_key)
+    offsite: bool = False  # changed captures go to R2
+    schedule: Literal["6h", "weekly", "manual"] = "weekly"
 
 
 class CDClient:
@@ -56,11 +65,19 @@ class CDClient:
     def archive_targets(self) -> list[Target]:
         found: dict[str, Target] = {}
         no_wb = {w["url"] for w in self._no_wayback_watches()}
+        existing = self.tag_index()
+        # Opt-in tags: one that does not exist in changedetection just means no watch has it.
+        has = {t: {w["url"] for w in self.watches(t)} if t in existing else set()
+               for t in ("offsite", "wayback", "every-6h", "manual")}
         for tag, scope in (("archive", "page"), ("archive-site", "host")):
-            for w in self.watches(tag):
+            for key, w in self.watch_index(tag).items():
+                u = w["url"]
                 lc = w.get("last_changed")
                 lc = lc if isinstance(lc, int) and not isinstance(lc, bool) and 0 <= lc <= MAX_EPOCH else None
-                found[w["url"]] = Target(w["url"], scope, w.get("uuid"), w.get("title") or "", lc, w["url"] not in no_wb)
+                sched = "manual" if u in has["manual"] else "6h" if u in has["every-6h"] else "weekly"
+                found[u] = Target(u, scope, w.get("uuid"), w.get("title") or "", lc,
+                                  u in has["wayback"] and u not in no_wb, str(w.get("uuid") or key),
+                                  u in has["offsite"], sched)
         return sorted(found.values(), key=lambda t: t.url)
 
     def _no_wayback_watches(self) -> list[dict]:
