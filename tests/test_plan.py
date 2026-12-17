@@ -169,7 +169,33 @@ def test_archive_all_takes_every_watch_including_manual(tmp_path, monkeypatch):
     _old_run(tmp_path / "runs", "20251231T230000Z", {"k1"})  # just attempted: not due, but ARCHIVE_ALL ignores that
     main(["plan", "--runs-dir", str(tmp_path / "runs")])
     m = json.loads((tmp_path / "runs" / "20260101T000000Z" / "manifest.json").read_text())
-    assert m["on_demand"] is True and [c["key"] for c in m["captures"]] == ["k1", "k3"]
+    assert m["on_demand"] is True and [c["key"] for c in m["captures"]] == ["k3", "k1"]  # oldest attempt first
+
+
+@respx.mock
+def test_archive_all_keeps_the_run_time_budget(tmp_path, monkeypatch, capsys):
+    _plan_env(tmp_path, monkeypatch)
+    monkeypatch.setenv("ARCHIVE_ALL", "1")
+    hosts = [tgt(f"https://example.org/{i}", "host", key=f"h{i}", schedule="manual") for i in range(3)]
+    respx.get(TURL).mock(return_value=httpx.Response(200, json={"targets": hosts, "no_wayback": []}))
+    _old_run(tmp_path / "runs", "20251231T230000Z", {"h0"})  # h0 was just captured, so it waits
+    main(["plan", "--runs-dir", str(tmp_path / "runs")])
+    m = json.loads((tmp_path / "runs" / "20260101T000000Z" / "manifest.json").read_text())
+    assert [c["key"] for c in m["captures"]] == ["h1", "h2"]
+    assert "1 watch(es) over the run time budget" in capsys.readouterr().err
+
+
+def test_typed_urls_keep_the_run_time_budget(tmp_path, monkeypatch, capsys):
+    urls = [f"https://example.com/p{i}" for i in range(10)]
+    monkeypatch.setenv("ARCHIVE_URLS", ",".join(urls))
+    monkeypatch.setenv("RUN_STAMP", "20260101T000000Z")
+    monkeypatch.delenv("CD_URL", raising=False)
+    monkeypatch.delenv("TARGETS_URL", raising=False)
+    monkeypatch.setenv("WORK_DIR", str(tmp_path / "work"))
+    main(["plan", "--runs-dir", str(tmp_path)])
+    m = json.loads((tmp_path / "20260101T000000Z" / "manifest.json").read_text())
+    assert [c["url"] for c in m["captures"]] == urls[:9]  # 9 x 600 s = 5400 s
+    assert "not captured: https://example.com/p9" in capsys.readouterr().err
 
 
 @respx.mock

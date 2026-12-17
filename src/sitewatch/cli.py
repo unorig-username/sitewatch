@@ -12,6 +12,7 @@ from sitewatch.plan import (
     check_targets,
     due_captures,
     fetch_targets,
+    fit_budget,
     run_plan,
     targets_from_env,
 )
@@ -41,11 +42,18 @@ def _plan(args: argparse.Namespace) -> int:
             except Exception as e:  # noqa: BLE001, unknown list: seal then submits nothing to Wayback
                 print(f"sitewatch: targets unavailable, typed URLs are ad-hoc and Wayback is off: {e}",
                       file=sys.stderr)
-            targets = targets_from_env(override, watches)
+            # the manual Job shares the CronJob deadline, so on-demand runs keep the same budget
+            targets, skipped = fit_budget(targets_from_env(override, watches))
+            if skipped:
+                print(f"sitewatch: over the run time budget, not captured: {' '.join(t.url for t in skipped)}",
+                      file=sys.stderr)
         else:
             targets, no_wayback = tagged()
-            if not archive_all:
-                targets = due_captures(targets, run_dir.parent, time.time(), before=run_dir.name)
+            planned = due_captures(targets, run_dir.parent, time.time(), before=run_dir.name, every=archive_all)
+            if archive_all and len(planned) < len(targets):
+                print(f"sitewatch: {len(targets) - len(planned)} watch(es) over the run time budget wait for "
+                      "the next run", file=sys.stderr)
+            targets = planned
     except (ValueError, httpx.HTTPError) as e:
         sys.exit(f"sitewatch: {e}")
     n = run_plan(run_dir, targets, on_demand=bool(override.strip()) or archive_all,

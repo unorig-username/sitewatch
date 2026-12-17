@@ -110,26 +110,34 @@ def _epoch(stamp: str) -> float:
     return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC).timestamp()
 
 
-def due_captures(targets: list[Target], runs_dir: Path, now: float, before: str | None = None) -> list[Target]:
+def fit_budget(targets: list[Target]) -> tuple[list[Target], list[Target]]:
+    """Takes captures in order while their time limits fit RUN_BUDGET (at least one): (taken, left over)."""
+    used, n = 0, 0
+    for t in targets:
+        if n and used + TIME_LIMIT[t.scope] > RUN_BUDGET:
+            break
+        used += TIME_LIMIT[t.scope]
+        n += 1
+    return targets[:n], targets[n:]
+
+
+def due_captures(targets: list[Target], runs_dir: Path, now: float, before: str | None = None,
+                 every: bool = False) -> list[Target]:
     """Scheduled captures whose last attempt is older than their interval minus SLACK (or never was), most
-    overdue first, as many as fit RUN_BUDGET (at least one); the rest stay due for the next run."""
+    overdue first, as many as fit RUN_BUDGET (at least one); the rest stay due for the next run.
+    every: all targets, manual ones too, oldest attempt first, so repeated on-demand runs reach the rest."""
     h = runs.history(runs_dir, before)
     due = []
     for t in targets:
-        if t.schedule == "manual":
+        if t.schedule == "manual" and not every:
             continue
         last = h.last_attempt(t.key, t.url)
-        overdue = math.inf if last is None else now - _epoch(last) - (INTERVAL[t.schedule] - SLACK)
-        if overdue > 0:
+        age = math.inf if last is None else now - _epoch(last)
+        overdue = age if every else age - (INTERVAL[t.schedule] - SLACK)
+        if overdue > 0 or every:
             due.append((overdue, t))
     due.sort(key=lambda d: -d[0])
-    picked, used = [], 0
-    for _, t in due:
-        if picked and used + TIME_LIMIT[t.scope] > RUN_BUDGET:
-            break
-        picked.append(t)
-        used += TIME_LIMIT[t.scope]
-    return picked
+    return fit_budget([t for _, t in due])[0]
 
 
 def run_plan(run_dir: Path, targets: list[Target], on_demand: bool, work_dir: Path | None = None,
