@@ -8,7 +8,9 @@ COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
 RUN uv sync --frozen --no-dev --no-editable
 # The ots CLI lives in its own venv so its pins cannot conflict with the app.
-RUN uv venv /opt/ots && uv pip install --python /opt/ots/bin/python --compile-bytecode opentimestamps-client
+# Hash-pinned; regenerate docker/ots-requirements.txt as described in its first line.
+COPY docker/ots-requirements.txt /tmp/ots-requirements.txt
+RUN uv venv /opt/ots && uv pip install --python /opt/ots/bin/python --compile-bytecode --require-hashes -r /tmp/ots-requirements.txt
 
 FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 ARG REVISION=unknown
@@ -16,6 +18,8 @@ LABEL org.opencontainers.image.source="https://github.com/unorig-username/sitewa
       org.opencontainers.image.description="Watch websites for changes and keep verifiable archives" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="${REVISION}"
+# Tradeoff: upgrading makes the image depend on build date beyond the base digest pin, but ships fixes the pinned base lacks;
+# re-pin the base digest regularly (dependabot) to shrink the gap.
 # Pick up Debian security fixes newer than the pinned base, and drop pip (unused at runtime, vendors a flagged setuptools).
 RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
     && rm -rf /usr/local/lib/python3.14/site-packages/pip* /usr/local/bin/pip*

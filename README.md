@@ -43,3 +43,7 @@ Set `REQUIRE_ACCESS_JWT=1`, `CF_ACCESS_TEAM_DOMAIN` (for example `myteam.cloudfl
 a3d0c2b52c454bd8b02b6210ea5dd4e9c12ba00939a47891dbc946c09c89f92c  ui.js
 db8f3a37d1b528fec6b97fc9517b7b3ba97195f5f87ef6ebefbe29caf4a126cf  sw.js
 ```
+
+## Releases
+
+Pushing a `v*` tag builds and publishes `ghcr.io/unorig-username/sitewatch` for linux/amd64 and linux/arm64, then scans the pushed digest of each arch with Trivy. If the release run fails, do not deploy that tag.
