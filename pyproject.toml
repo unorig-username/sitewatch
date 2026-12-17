@@ -1,6 +1,6 @@
 [project]
 name = "sitewatch"
-version = "0.5.0"
+version = "0.5.1"
 description = "Watch websites for changes and keep verifiable archives"
 readme = "README.md"
 license = "MIT"
