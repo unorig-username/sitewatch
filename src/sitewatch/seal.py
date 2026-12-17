@@ -17,6 +17,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from sitewatch import notify, runs, wayback
+from sitewatch.plan import MAX_TARGETS_BYTES
 
 OtsRunner = Callable[[list[str]], tuple[int, str]]
 Alert = Callable[[str, str, str], None]
@@ -185,12 +186,13 @@ def _put_snapshot(r2: R2, status: Path, prefix: str) -> str:
 
 def _manifest_targets(p: Path) -> set[tuple]:
     """(url, scope) of a sibling run's manifest; empty (so everything counts as new) if unreadable."""
+    cap = 2 * MAX_TARGETS_BYTES  # what plan can write
     try:
         if p.is_symlink():
             return set()
         with p.open("rb") as fh:
-            raw = fh.read(runs.STATUS_CAP + 1)
-        if len(raw) > runs.STATUS_CAP:
+            raw = fh.read(cap + 1)
+        if len(raw) > cap:
             return set()
         return {(t.get("url"), t.get("scope")) for t in json.loads(raw)["targets"]}
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -204,8 +206,14 @@ def _r2_decision(run_dir: Path, manifest: dict) -> tuple[bool, str]:
     for s in runs.stamps(run_dir.parent, before=run_dir.name):
         prev = runs.read(run_dir.parent / s)
         r = prev.raw.get("r2")
-        # only a fully good run (crawled, uploaded) can stand for "everything up to its stamp is safe off-site"
-        if not (prev.state == "ok" and isinstance(r, dict) and r.get("ok") is True and not r.get("skipped")):
+        # only a run that crawled everything and uploaded can stand for "everything up to its stamp is safe off-site";
+        # Wayback and OTS state do not matter here
+        pages = prev.raw.get("pages")
+        if not (
+            isinstance(r, dict) and r.get("ok") is True and not r.get("skipped")
+            and prev.raw.get("crawl_exit") == 0 and not prev.raw.get("wacz_changed")
+            and isinstance(pages, list) and all(isinstance(p, dict) and p.get("crawled") is True for p in pages)
+        ):
             continue
         old = _manifest_targets(run_dir.parent / s / "manifest.json")
         since = datetime.strptime(s, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC).timestamp()

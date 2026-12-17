@@ -646,7 +646,7 @@ def test_r2_partial_prior_is_not_a_baseline(tmp_path):
     prior = _prior(tmp_path, "20251231T000000Z")
     seal(prior, CFG, **f.kw())
     st0 = json.loads((prior / "status.json").read_text())
-    st0["state"] = "partial"
+    st0["pages"][0]["crawled"] = False
     (prior / "status.json").write_text(json.dumps(st0))
     d = make_run(tmp_path)
     m = json.loads((d / "manifest.json").read_text())
@@ -712,3 +712,18 @@ def test_r2_prior_manifest_symlink_means_new(tmp_path):
     pm.unlink()
     pm.symlink_to(real)
     assert seal(d, CFG, **f.kw())["r2_reason"] == "changed: 2 target(s)"
+
+
+@respx.mock
+def test_r2_wayback_error_prior_is_still_a_baseline(tmp_path):
+    respx.post(SAVE).mock(return_value=httpx.Response(500))
+    f = Fakes()
+    prior = _prior(tmp_path, "20251231T000000Z")
+    pst = seal(prior, CFG, **f.kw())
+    assert pst["state"] == "partial" and pst["r2"]["ok"] and pst["crawl_exit"] == 0
+    d = make_run(tmp_path)
+    m = json.loads((d / "manifest.json").read_text())
+    for t in m["targets"]:
+        t["last_changed"] = OLD
+    (d / "manifest.json").write_text(json.dumps(m))
+    assert seal(d, CFG, **f.kw())["r2_reason"] == "no change since 20251231T000000Z"
