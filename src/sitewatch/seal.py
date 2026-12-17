@@ -180,11 +180,15 @@ def _put(r2: R2, path: Path, key: str) -> str:
     return "uploaded"
 
 
-def _put_snapshot(r2: R2, status: Path, prefix: str) -> str:
+def _put_snapshot(r2: R2, run_dir: Path, st: dict) -> str:
+    """Write-once copy of the run status in R2, holding only the offsite captures: the rest stay local."""
+    snap = run_dir / ".status.r2.json"
+    _write(snap, json.dumps(dict(st, captures=[c for c in st.get("captures") or [] if c.get("offsite") is True]), indent=2))
+    prefix = f"runs/{run_dir.name}/"
     try:
-        return _put(r2, status, prefix + "status.json")
+        return _put(r2, snap, prefix + "status.json")
     except Conflict:
-        return _put(r2, status, prefix + f"status-{_now(compact=True)}.json")
+        return _put(r2, snap, prefix + f"status-{_now(compact=True)}.json")
 
 
 def redact(url: str) -> str:
@@ -287,7 +291,7 @@ def upgrade_stamps(
     clock: Callable[[], float] = time.monotonic,
     skip: str | None = None,
 ) -> int:
-    """Upgrade pending proofs: per capture for status version 2 (R2 under runs/<stamp>/<key>/), else the run's one WACZ."""
+    """Upgrade pending proofs: per capture for status version 2 (R2 under runs/<stamp>/<key>/), else the run's one WACZ, locally."""
     deadline, n = clock() + budget_s, 0
     for sp in sorted(runs_dir.glob("*/status.json")):
         if sp.parent.name == skip:
@@ -305,8 +309,8 @@ def upgrade_stamps(
                          for c in st.get("captures") or []
                          if isinstance(c, dict) and isinstance(c.get("wacz"), dict)
                          and isinstance(c.get("key"), str) and runs.KEY_RE.fullmatch(c["key"])]
-            else:
-                units = [(st.get("wacz") or {}, (st.get("r2") or {}).get("skipped") is True, f"runs/{d.name}/")]
+            else:  # v1 (one WACZ of every site): R2 was emptied for per-capture runs, so these stay local
+                units = [(st.get("wacz") or {}, True, f"runs/{d.name}/")]
             dirty = snapshot = False
             for w, skipped, prefix in units:
                 rr = None if skipped else r2  # a capture skipped for R2 never gets anything uploaded later
@@ -315,7 +319,7 @@ def upgrade_stamps(
             if dirty:
                 write_status(d, st)
             if snapshot:
-                _put_snapshot(r2, sp, f"runs/{d.name}/")
+                _put_snapshot(r2, d, st)
         except Exception as e:  # noqa: BLE001, one bad old run must not stop the others
             print(f"sitewatch: upgrade of {d.name} failed: {_err(e)}", file=sys.stderr)
     return n
@@ -707,7 +711,7 @@ def seal(
         st["status_upload"] = "pending"
         write_status(run_dir, st)
         try:
-            st["status_upload"] = _put_snapshot(r2, run_dir / "status.json", f"runs/{run_dir.name}/")
+            st["status_upload"] = _put_snapshot(r2, run_dir, st)
         except Exception as e:  # noqa: BLE001
             st["status_upload"] = f"error: {_err(e, cfg.r2_account_id)}"
             if st["state"] == "ok":

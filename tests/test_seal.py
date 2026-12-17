@@ -164,6 +164,18 @@ def test_seal_happy_path_one_wacz_per_capture(tmp_path):
 
 
 @respx.mock
+def test_r2_status_snapshot_holds_only_offsite_captures(tmp_path):
+    d = make_run(tmp_path, caps=[cap(URLS[0], "a"), cap(URLS[1], "b", offsite=False)])
+    mock_wayback()
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    f = Fakes()
+    st = seal(d, CFG, **f.kw())
+    assert st["status_upload"] == "uploaded" and [c["key"] for c in st["captures"]] == ["a", "b"]
+    snap = json.loads(f.r2.bodies[P + "status.json"])
+    assert [c["key"] for c in snap["captures"]] == ["a"] and b"example.org" not in f.r2.bodies[P + "status.json"]
+
+
+@respx.mock
 def test_unchanged_capture_keeps_only_its_status(tmp_path):
     mock_wayback()
     respx.get(HC).mock(return_value=httpx.Response(200))
@@ -503,9 +515,11 @@ def test_upgrade_stamps_still_handles_v1_runs(tmp_path):
         (tmp_path / stamp / "status.json").write_text(json.dumps(st))
     f = Fakes(upgrade_out="Success! Timestamp complete")
     assert upgrade_stamps(tmp_path, ots=f.ots, r2=f.r2) == 2
-    assert f.keys == [P + f"{STAMP}.wacz.ots.complete", P + "status.json"]
-    w2 = json.loads((tmp_path / STAMP2 / "status.json").read_text())["wacz"]
-    assert (w2["ots_state"], w2["ots_r2"]) == ("complete", "skipped")
+    assert f.keys == []  # v1 runs list every site: their proofs are upgraded locally, never sent to R2 again
+    for stamp in (STAMP, STAMP2):
+        w = json.loads((tmp_path / stamp / "status.json").read_text())["wacz"]
+        assert (w["ots_state"], w["ots_r2"]) == ("complete", "skipped")
+    assert upgrade_stamps(tmp_path, ots=f.ots, r2=f.r2) == 0 and len(f.ots_calls) == 2 and f.keys == []
 
 
 def test_upgrade_stamps_rejects_unsafe_names_and_budget(tmp_path):
