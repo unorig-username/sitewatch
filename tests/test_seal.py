@@ -232,6 +232,11 @@ def test_fingerprint(tmp_path):
     assert fp(a, b, {"url": "https://example.com/c"}, raw="{bad\n[1]\n") == base  # no text: ignored
     assert fp({"format": "json-pages-1.0"}, {"url": "https://example.com/", "text": " \n"}) is None
     assert fingerprint(tmp_path / "missing.jsonl") is None
+    extra = tmp_path / "extraPages.jsonl"
+    extra.write_text(json.dumps(b) + "\n")
+    assert fp(a) != base and fingerprint(tmp_path / "pages.jsonl", extra) == base  # pairs from both lists
+    extra.write_text(json.dumps(dict(b, text="changed")) + "\n")
+    assert fingerprint(tmp_path / "pages.jsonl", extra) != base  # a non-seed page change is a change
 
 
 @respx.mock
@@ -573,16 +578,19 @@ def test_seal_copies_from_crawl_dir_and_hashes_copy(tmp_path):
     d, crawl = _runs(tmp_path)
     src = crawl / STAMP / "a" / "collections" / "a"
     (src / "extra.bin").write_bytes(b"not copied")
-    (src / "pages" / "extraPages.jsonl").write_text("{}\n")
+    # Browsertrix lists only seeds in pages.jsonl; every other crawled page is in extraPages.jsonl
+    (src / "pages" / "extraPages.jsonl").write_text(json.dumps({"url": "https://example.com/b", "text": "b"}) + "\n")
     st = seal(d, _crawl_cfg(crawl), **Fakes().kw())
     c = st["captures"][0]
     assert st["state"] == "ok", st
     assert (d / "a/a.wacz").read_bytes() == (src / "a.wacz").read_bytes() and not (d / "a/a.wacz").is_symlink()
     assert (d / "a/pages.jsonl").read_bytes() == (src / "pages" / "pages.jsonl").read_bytes()
+    assert (d / "a/extraPages.jsonl").read_bytes() == (src / "pages" / "extraPages.jsonl").read_bytes()
     assert sorted(p.name for p in (d / "a").iterdir()) == [
-        ".manifest.r2.json", "a.wacz", "a.wacz.ots", "a.wacz.sha256", "crawl.exit", "pages.jsonl"]
+        ".manifest.r2.json", "a.wacz", "a.wacz.ots", "a.wacz.sha256", "crawl.exit", "extraPages.jsonl", "pages.jsonl"]
     assert c["wacz"]["sha256"] == hashlib.sha256((d / "a/a.wacz").read_bytes()).hexdigest()
-    assert c["crawl_exit"] == 0 and c["pages"][0]["crawled"] is True
+    assert c["crawl_exit"] == 0 and [(p["url"], p["crawled"]) for p in c["pages"]] == [
+        (URLS[0], True), ("https://example.com/b", True)]
 
 
 def test_seal_refuses_symlinked_wacz_in_crawl_dir(tmp_path):

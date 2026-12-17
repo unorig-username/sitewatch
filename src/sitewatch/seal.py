@@ -382,11 +382,18 @@ def _copy_from_crawl(crawl: Path, rel: str, run_dir: Path, dst: Path, cap: int) 
         os.close(dfd)
 
 
-def _crawled_urls(pages_jsonl: Path) -> set[str]:
-    with pages_jsonl.open("rb") as fh:
-        data = fh.read(PAGES_CAP)
+def _read_pages(files: tuple[Path, ...]) -> list[bytes]:
+    """Lines of each capped page list (Browsertrix puts seeds in pages.jsonl, other pages in extraPages.jsonl)."""
+    lines = []
+    for f in files:
+        with f.open("rb") as fh:
+            lines += fh.read(PAGES_CAP).splitlines()
+    return lines
+
+
+def _crawled_urls(*files: Path) -> set[str]:
     seen = set()
-    for line in data.splitlines():
+    for line in _read_pages(files):
         try:
             seen.add(str(json.loads(line).get("url", "")).rstrip("/"))
         except Exception:  # noqa: BLE001, S112
@@ -394,16 +401,15 @@ def _crawled_urls(pages_jsonl: Path) -> set[str]:
     return seen
 
 
-def fingerprint(pages_jsonl: Path) -> str | None:
-    """sha256 over the sorted (url without trailing slash, sha256 of whitespace-collapsed text) pairs of a
-    capped pages.jsonl; None when it has no readable text, which counts as changed."""
+def fingerprint(*files: Path) -> str | None:
+    """sha256 over the sorted (url without trailing slash, sha256 of whitespace-collapsed text) pairs of the
+    capped page lists; None when they have no readable text, which counts as changed."""
     try:
-        with pages_jsonl.open("rb") as fh:
-            data = fh.read(PAGES_CAP)
+        lines = _read_pages(files)
     except OSError:
         return None
     pairs = set()
-    for line in data.splitlines():
+    for line in lines:
         try:
             rec = json.loads(line)
             u, text = rec.get("url"), " ".join(rec.get("text").split())
@@ -430,9 +436,9 @@ def _capture(run_dir: Path, cfg: SealConfig, m: dict, c: dict, kept: dict, ots: 
     changed, hash and stamp it. Fills c; returns the crawled URLs. Nothing leaves the node here."""
     stamp, key = run_dir.name, c["key"]
     d = run_dir / key
-    wacz, pj, exit_f = d / f"{key}.wacz", d / "pages.jsonl", d / "crawl.exit"
+    wacz, pj, xj, exit_f = d / f"{key}.wacz", d / "pages.jsonl", d / "extraPages.jsonl", d / "crawl.exit"
     sha_f, ots_f = d / f"{wacz.name}.sha256", d / f"{wacz.name}.ots"
-    for p in (d, wacz, pj, exit_f, sha_f, ots_f):
+    for p in (d, wacz, pj, xj, exit_f, sha_f, ots_f):
         _check(run_dir, p)
     if cfg.crawl_dir:
         # The crawl container never sees /runs; take only the WACZ, page list and exit code, then work on the copies.
@@ -440,6 +446,7 @@ def _capture(run_dir: Path, cfg: SealConfig, m: dict, c: dict, kept: dict, ots: 
         coll = f"{key}/collections/{key}/"
         _copy_from_crawl(src, coll + wacz.name, run_dir, wacz, cfg.copy_cap)
         _copy_from_crawl(src, coll + "pages/pages.jsonl", run_dir, pj, cfg.copy_cap)
+        _copy_from_crawl(src, coll + "pages/extraPages.jsonl", run_dir, xj, cfg.copy_cap)
         fd = _open_crawl(src, f"{key}/crawl.exit")
         if fd is not None:
             with os.fdopen(fd, "rb") as fh:
@@ -449,20 +456,21 @@ def _capture(run_dir: Path, cfg: SealConfig, m: dict, c: dict, kept: dict, ots: 
         c["crawl_exit"] = int(exit_f.read_text().strip())
     except (OSError, ValueError):
         c["crawl_exit"] = None
-    seen = _crawled_urls(pj) if pj.is_file() else set()
+    pages = [f for f in (pj, xj) if f.is_file()]
+    seen = _crawled_urls(*pages)
     if c["crawl_exit"] != 0 or not wacz.is_file():
         c["state"] = "failed"
         c["error"] = f"crawl exit {c['crawl_exit']}" + ("" if wacz.is_file() else ", no WACZ")
-        for f in (wacz, pj):  # a failed capture leaves only its status record
+        for f in (wacz, pj, xj):  # a failed capture leaves only its status record
             f.unlink(missing_ok=True)
         return seen
 
-    c["fingerprint"] = fp = fingerprint(pj) if pj.is_file() else None
+    c["fingerprint"] = fp = fingerprint(*pages) if pages else None
     last = kept.get(key)
     # a last copy that never reached R2 does not count, so this one goes instead
     if fp is not None and last and last["fingerprint"] == fp and last["r2_ok"]:
         c.update(state="unchanged", changed=False, unchanged_since=last["stamp"])
-        for f in (wacz, pj):
+        for f in (wacz, pj, xj):
             f.unlink(missing_ok=True)
         return seen
     c["changed"] = True
