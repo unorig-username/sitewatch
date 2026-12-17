@@ -210,7 +210,8 @@ def _r2_decision(run_dir: Path, manifest: dict) -> tuple[bool, str]:
         # Wayback and OTS state do not matter here
         pages = prev.raw.get("pages")
         if not (
-            isinstance(r, dict) and r.get("ok") is True and not r.get("skipped")
+            prev.state in ("ok", "partial")  # set only after the Wayback loop finished
+            and isinstance(r, dict) and r.get("ok") is True and not r.get("skipped")
             and prev.raw.get("crawl_exit") == 0 and not prev.raw.get("wacz_changed")
             and isinstance(pages, list) and all(isinstance(p, dict) and p.get("crawled") is True for p in pages)
         ):

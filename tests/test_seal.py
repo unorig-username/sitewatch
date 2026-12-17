@@ -727,3 +727,20 @@ def test_r2_wayback_error_prior_is_still_a_baseline(tmp_path):
         t["last_changed"] = OLD
     (d / "manifest.json").write_text(json.dumps(m))
     assert seal(d, CFG, **f.kw())["r2_reason"] == "no change since 20251231T000000Z"
+
+
+@respx.mock
+def test_r2_interrupted_prior_is_not_a_baseline(tmp_path):
+    mock_wayback()
+    f = Fakes()
+    prior = _prior(tmp_path, "20251231T000000Z")
+    seal(prior, CFG, **f.kw())
+    st0 = json.loads((prior / "status.json").read_text())
+    st0["state"], st0["pages"] = "sealing", st0["pages"][:1]
+    (prior / "status.json").write_text(json.dumps(st0))
+    d = make_run(tmp_path)
+    m = json.loads((d / "manifest.json").read_text())
+    for t in m["targets"]:
+        t["last_changed"] = OLD
+    (d / "manifest.json").write_text(json.dumps(m))
+    assert seal(d, CFG, **f.kw())["r2_reason"] == "baseline"
