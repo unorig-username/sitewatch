@@ -60,6 +60,8 @@ R2 mirrors kept captures under `runs/<stamp>/<key>/`. Runs from before per-captu
 
 A weekly check re-hashes every kept WACZ against the sha256 recorded when it was sealed and writes `fixity.json` (`time`, `checked`, `ok`, `missing`, `mismatched`, `bytes`, `usage_pct`). It sends an alert for any missing or mismatched file and when the volume passes 50% and 80% use. The status page shows the free and used space of the runs volume and the last fixity result.
 
+`sitewatch fixity --runs-dir /runs [--scratch-dir DIR]` runs the check. It re-hashes each kept WACZ named by a status file (old and per-capture runs) without following symlinks, also compares against the latest `hashes.log` entry, and lists up to 50 problems in `fixity.json`. Usage alerts go out once per upward crossing (`alerted_level`) and re-arm when usage falls back. `--scratch-dir` removes subdirectories older than 24 hours, left by crawls that died. Alerts go to `APPRISE_URL`; `HC_PING_URL`, if set, gets a success or `/fail` ping. It exits non-zero only when a file is missing or mismatched.
+
 ## Status page
 
 ```
