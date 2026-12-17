@@ -18,6 +18,7 @@ def client():
 
 @respx.mock
 def test_archive_targets_merges_tags(client):
+    respx.get(f"{BASE}/api/v1/tags").respond(200, json={"t9": {"uuid": "t9", "title": "no-wayback"}})
     route = respx.get(f"{BASE}/api/v1/watch")
     route.side_effect = lambda req: httpx.Response(
         200,
@@ -107,6 +108,9 @@ def test_archive_targets_last_changed_out_of_range_is_none():
     from sitewatch.cd import MAX_EPOCH, CDClient
 
     class C(CDClient):
+        def tag_index(self):
+            return {"no-wayback": "t9"}
+
         def watches(self, tag=None):
             if tag != "archive":
                 return []
@@ -119,8 +123,18 @@ def test_archive_targets_last_changed_out_of_range_is_none():
 
 @respx.mock
 def test_archive_targets_fails_when_no_wayback_lookup_fails(client):
+    respx.get(f"{BASE}/api/v1/tags").respond(200, json={"t9": {"uuid": "t9", "title": "no-wayback"}})
     route = respx.get(f"{BASE}/api/v1/watch")
     route.side_effect = lambda req: (httpx.Response(500, text="boom") if req.url.params["tag"] == "no-wayback"
                                      else httpx.Response(200, json={"u1": watch("u1", "https://example.com/a")}))
     with pytest.raises(CDError):
         client.archive_targets()
+
+
+@respx.mock
+def test_archive_targets_fails_when_no_wayback_tag_is_missing(client):
+    respx.get(f"{BASE}/api/v1/tags").respond(200, json={"t1": {"uuid": "t1", "title": "archive"}})
+    watches = respx.get(f"{BASE}/api/v1/watch").respond(200, json={"u1": watch("u1", "https://example.com/a")})
+    with pytest.raises(CDError):
+        client.archive_targets()
+    assert not watches.called

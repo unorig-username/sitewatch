@@ -56,6 +56,9 @@ class CDClient:
     def archive_targets(self) -> list[Target]:
         found: dict[str, Target] = {}
         # Same tag filter as archive/archive-site; an API error here fails the whole call (fail closed).
+        # An unknown tag filters to nothing, so a renamed or deleted tag must not quietly re-enable Wayback.
+        if "no-wayback" not in self.tag_index():
+            raise CDError(409, "tag 'no-wayback' is missing in changedetection; create it before archiving")
         no_wb = {w["url"] for w in self.watches("no-wayback")}
         for tag, scope in (("archive", "page"), ("archive-site", "host")):
             for w in self.watches(tag):
