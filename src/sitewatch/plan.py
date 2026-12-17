@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
-from sitewatch.cd import Target
+from sitewatch.cd import MAX_EPOCH, Target
 
 
 def build_crawl_config(targets: list[Target], page_limit: int = 300) -> dict:
@@ -26,7 +26,6 @@ def build_crawl_config(targets: list[Target], page_limit: int = 300) -> dict:
 
 
 MAX_TARGETS = 500
-MAX_EPOCH = 4102444800  # 2100-01-01, anything later is not a real change time
 MAX_TARGETS_BYTES = 2 * 1024 * 1024
 
 

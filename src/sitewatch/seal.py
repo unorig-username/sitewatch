@@ -183,6 +183,20 @@ def _put_snapshot(r2: R2, status: Path, prefix: str) -> str:
         return _put(r2, status, prefix + f"status-{_now(compact=True)}.json")
 
 
+def _manifest_targets(p: Path) -> set[tuple]:
+    """(url, scope) of a sibling run's manifest; empty (so everything counts as new) if unreadable."""
+    try:
+        if p.is_symlink():
+            return set()
+        with p.open("rb") as fh:
+            raw = fh.read(runs.STATUS_CAP + 1)
+        if len(raw) > runs.STATUS_CAP:
+            return set()
+        return {(t.get("url"), t.get("scope")) for t in json.loads(raw)["targets"]}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return set()
+
+
 def _r2_decision(run_dir: Path, manifest: dict) -> tuple[bool, str]:
     """Upload this run to R2? Decided from the manifest and earlier runs' local status.json only."""
     if manifest.get("on_demand"):
@@ -190,17 +204,16 @@ def _r2_decision(run_dir: Path, manifest: dict) -> tuple[bool, str]:
     for s in runs.stamps(run_dir.parent, before=run_dir.name):
         prev = runs.read(run_dir.parent / s)
         r = prev.raw.get("r2")
-        if not (isinstance(r, dict) and r.get("ok") is True and not r.get("skipped") and r.get("files")):
-            continue  # a failed or skipped run does not count as uploaded
-        try:
-            old = {t.get("url") for t in json.loads((run_dir.parent / s / "manifest.json").read_text())["targets"]}
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            old = set()
+        # only a fully good run (crawled, uploaded) can stand for "everything up to its stamp is safe off-site"
+        if not (prev.state == "ok" and isinstance(r, dict) and r.get("ok") is True and not r.get("skipped")):
+            continue
+        old = _manifest_targets(run_dir.parent / s / "manifest.json")
         since = datetime.strptime(s, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC).timestamp()
         n = 0
         for t in manifest.get("targets", []):
-            lc = t.get("last_changed")
-            n += t.get("url") not in old or (isinstance(lc, int) and not isinstance(lc, bool) and lc > since)
+            lc = t.get("last_changed")  # unknown (null or invalid) counts as changed
+            known = isinstance(lc, int) and not isinstance(lc, bool)
+            n += (t.get("url"), t.get("scope")) not in old or not known or lc > since
         return (True, f"changed: {n} target(s)") if n else (False, f"no change since {s}")
     return True, "baseline"
 
@@ -433,7 +446,10 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
     prefix = f"runs/{stamp}/"
     st["r2"] = {"prefix": prefix, "ok": False, "error": cfg.r2_problem, "files": {}}
     if r2:
-        upload, st["r2_reason"] = _r2_decision(run_dir, manifest)
+        try:
+            upload, st["r2_reason"] = _r2_decision(run_dir, manifest)
+        except Exception as e:  # noqa: BLE001, when in doubt upload
+            upload, st["r2_reason"] = True, f"decision error: {type(e).__name__}"
         if not upload:
             st["r2"].update(ok=True, error=None, skipped=True)
             st["wacz"]["ots_r2"] = "skipped"

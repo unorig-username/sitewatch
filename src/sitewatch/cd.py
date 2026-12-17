@@ -21,6 +21,9 @@ def _norm(url: str) -> tuple[str, str, str, str]:
     return u.scheme.lower(), u.netloc.lower(), u.path.rstrip("/"), u.query
 
 
+MAX_EPOCH = 4102444800  # 2100-01-01, anything later is not a real change time
+
+
 @dataclass(frozen=True)
 class Target:
     url: str
@@ -54,7 +57,7 @@ class CDClient:
         for tag, scope in (("archive", "page"), ("archive-site", "host")):
             for w in self.watches(tag):
                 lc = w.get("last_changed")
-                lc = lc if isinstance(lc, int) and not isinstance(lc, bool) and lc >= 0 else None
+                lc = lc if isinstance(lc, int) and not isinstance(lc, bool) and 0 <= lc <= MAX_EPOCH else None
                 found[w["url"]] = Target(w["url"], scope, w.get("uuid"), w.get("title") or "", lc)
         return sorted(found.values(), key=lambda t: t.url)
 

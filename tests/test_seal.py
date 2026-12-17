@@ -569,6 +569,9 @@ def _run_with(tmp_path, prior_stamp="20251231T000000Z", last_changed=None, on_de
     return d, f
 
 
+OLD = 1767052800  # 2025-12-30 UTC, before the prior run
+
+
 @respx.mock
 def test_r2_baseline_uploads_first_run(tmp_path):
     mock_wayback()
@@ -600,7 +603,7 @@ def test_r2_uploaded_when_target_changed(tmp_path):
 @respx.mock
 def test_r2_uploaded_when_target_is_new(tmp_path):
     mock_wayback()
-    d, f = _run_with(tmp_path, last_changed=None, urls=[*URLS, "https://example.com/new"])
+    d, f = _run_with(tmp_path, last_changed=OLD, urls=[*URLS, "https://example.com/new"])
     st = seal(d, CFG, **f.kw())
     assert st["r2_reason"] == "changed: 1 target(s)" and P + WACZ in f.keys
 
@@ -634,3 +637,78 @@ def test_r2_skipped_run_does_not_become_baseline_and_upgrade_skips_it(tmp_path):
     w = json.loads((d / "status.json").read_text())["wacz"]
     assert (w["ots_state"], w["ots_r2"]) == ("complete", "skipped")
     assert upgrade_stamps(tmp_path, ots=f2.ots, r2=f2.r2, skip="20251231T000000Z") == 0
+
+
+@respx.mock
+def test_r2_partial_prior_is_not_a_baseline(tmp_path):
+    mock_wayback()
+    f = Fakes()
+    prior = _prior(tmp_path, "20251231T000000Z")
+    seal(prior, CFG, **f.kw())
+    st0 = json.loads((prior / "status.json").read_text())
+    st0["state"] = "partial"
+    (prior / "status.json").write_text(json.dumps(st0))
+    d = make_run(tmp_path)
+    m = json.loads((d / "manifest.json").read_text())
+    for t in m["targets"]:
+        t["last_changed"] = OLD
+    (d / "manifest.json").write_text(json.dumps(m))
+    assert seal(d, CFG, **f.kw())["r2_reason"] == "baseline"
+
+
+@respx.mock
+def test_r2_null_last_changed_counts_as_changed(tmp_path):
+    mock_wayback()
+    d, f = _run_with(tmp_path, last_changed=None)
+    assert seal(d, CFG, **f.kw())["r2_reason"] == "changed: 2 target(s)"
+
+
+@respx.mock
+def test_r2_scope_change_counts_as_new(tmp_path):
+    mock_wayback()
+    d, f = _run_with(tmp_path, last_changed=OLD)
+    m = json.loads((d / "manifest.json").read_text())
+    m["targets"][0]["scope"] = "host"
+    (d / "manifest.json").write_text(json.dumps(m))
+    assert seal(d, CFG, **f.kw())["r2_reason"] == "changed: 1 target(s)"
+
+
+@respx.mock
+def test_r2_a_uploaded_b_failed_c_uploads(tmp_path):
+    mock_wayback()
+    fa = Fakes()
+    seal(_prior(tmp_path, "20251230T000000Z"), CFG, **fa.kw())
+    b = _prior(tmp_path, "20251231T000000Z", last_changed=1767225600)  # 2025-12-31 UTC, after A
+    seal(b, CFG, **{**fa.kw(), "r2": FakeR2(fail_on=".wacz")})
+    c = make_run(tmp_path)
+    m = json.loads((c / "manifest.json").read_text())
+    for t in m["targets"]:
+        t["last_changed"] = 1767225600
+    (c / "manifest.json").write_text(json.dumps(m))
+    assert seal(c, CFG, **fa.kw())["r2_reason"] == "changed: 2 target(s)"
+
+
+@respx.mock
+def test_r2_decision_error_uploads_anyway(tmp_path, monkeypatch):
+    mock_wayback()
+    import sitewatch.seal as sm
+
+    def boom(*a):
+        raise RuntimeError("x")
+
+    monkeypatch.setattr(sm, "_r2_decision", boom)
+    f = Fakes()
+    st = seal(make_run(tmp_path), CFG, **f.kw())
+    assert st["r2_reason"] == "decision error: RuntimeError" and P + WACZ in f.keys and st["state"] == "ok"
+
+
+@respx.mock
+def test_r2_prior_manifest_symlink_means_new(tmp_path):
+    mock_wayback()
+    d, f = _run_with(tmp_path, last_changed=OLD)
+    pm = tmp_path / "20251231T000000Z" / "manifest.json"
+    real = tmp_path / "real.json"
+    real.write_text(pm.read_text())
+    pm.unlink()
+    pm.symlink_to(real)
+    assert seal(d, CFG, **f.kw())["r2_reason"] == "changed: 2 target(s)"

@@ -100,3 +100,17 @@ def test_diff_capped(client):
     respx.get(f"{BASE}/api/v1/watch/u1/difference/1/3").respond(404, text="nope")
     with pytest.raises(CDError):
         client.diff_capped("u1", "1", "3", 10)
+
+
+def test_archive_targets_last_changed_out_of_range_is_none():
+    from sitewatch.cd import MAX_EPOCH, CDClient
+
+    class C(CDClient):
+        def watches(self, tag=None):
+            if tag != "archive":
+                return []
+            return [{"url": f"https://example.com/{i}", "last_changed": v}
+                    for i, v in enumerate([5, True, 1.5, -1, MAX_EPOCH + 1, 1700000000_000, None])]
+
+    got = [t.last_changed for t in C("http://cd", "k").archive_targets()]
+    assert got == [5, None, None, None, None, None, None]
