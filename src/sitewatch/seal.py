@@ -196,17 +196,12 @@ NO_WAYBACK = "excluded (no-wayback)"
 
 
 def _no_wayback_rules(manifest: dict) -> list[str] | None:
-    """Hosts kept off Wayback; None when the manifest cannot say, and then nothing is submitted."""
+    """Hosts kept off Wayback; None when the manifest cannot say, and then nothing is submitted.
+    wayback=False only means "not opted in" (seal skips those captures), so it never blocks a host."""
     try:
         hosts = manifest["no_wayback"]
-        if not isinstance(hosts, list):
+        if not isinstance(hosts, list) or not all(isinstance(t["wayback"], bool) for t in manifest["captures"]):
             return None
-        hosts = list(hosts)
-        for t in manifest["captures"]:
-            if not isinstance(t["wayback"], bool):
-                return None
-            if not t["wayback"]:
-                hosts.append(urlsplit(t["url"]).hostname or "")
     except (KeyError, TypeError, AttributeError, ValueError):
         return None
     return hosts if all(isinstance(h, str) for h in hosts) else None

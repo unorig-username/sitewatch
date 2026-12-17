@@ -712,9 +712,9 @@ NW_URLS = ["https://example.com/a", "https://www.example.net/x", "https://exampl
 @respx.mock
 def test_no_wayback_capture_and_host_skipped_others_submitted_state_ok(tmp_path):
     caps = [cap(u, f"k{i}") for i, u in enumerate(NW_URLS)]
-    caps[0]["wayback"] = False  # page scope: still its whole host
-    caps[2].update(scope="host", wayback=False)  # host scope: www. variant and other paths too
-    d = make_run(tmp_path, caps=caps)
+    caps[0]["wayback"] = False  # not opted in
+    caps[2].update(scope="host", wayback=False)  # tagged no-wayback: cd folds it into wayback=False
+    d = make_run(tmp_path, caps=caps, no_wayback=["example.net"])  # its host: www. variant and other paths too
     mock_wayback()
     respx.get(HC).mock(return_value=httpx.Response(200))
     st = seal(d, CFG, **Fakes().kw())
@@ -722,6 +722,17 @@ def test_no_wayback_capture_and_host_skipped_others_submitted_state_ok(tmp_path)
     assert [c["pages"][0]["wayback"]["message"] for c in st["captures"][:3]] == [
         "not opted in", "excluded (no-wayback)", "not opted in"]
     assert st["captures"][3]["pages"][0]["wayback"]["status"] == "success" and st["state"] == "ok"
+
+
+@respx.mock
+def test_not_opted_in_capture_does_not_block_its_host(tmp_path):
+    caps = [cap("https://example.org/doc/AAA", "a"), cap("https://example.org/doc/BBB", "b", wayback=False)]
+    d = make_run(tmp_path, caps=caps)
+    mock_wayback()
+    respx.get(HC).mock(return_value=httpx.Response(200))
+    st = seal(d, CFG, **Fakes().kw())
+    assert _submitted(respx.routes[0]) == ["https://example.org/doc/AAA"]
+    assert st["captures"][1]["pages"][0]["wayback"]["message"] == "not opted in" and st["state"] == "ok"
 
 
 @respx.mock
