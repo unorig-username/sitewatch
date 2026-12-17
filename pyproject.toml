@@ -7,7 +7,7 @@ license = "MIT"
 authors = [
     { name = "unorig-username", email = "75267904+unorig-username@users.noreply.github.com" }
 ]
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "apprise>=2.4.0",
     "boto3>=1.45.2",
@@ -25,7 +25,7 @@ dependencies = [
 sitewatch = "sitewatch.cli:main"
 
 [build-system]
-requires = ["uv_build>=0.13.5,<0.14.0"]
+requires = ["uv_build>=0.13.17,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]

@@ -1,4 +1,4 @@
-# Regenerate: echo opentimestamps-client > ots.in && uv pip compile ots.in --generate-hashes --universal --python-version 3.14 --no-header -o docker/ots-requirements.txt
+# Regenerate: echo opentimestamps-client > ots.in && uv pip compile ots.in --generate-hashes --universal --python-version 3.15 --no-header -o docker/ots-requirements.txt
 gitdb==4.0.12 \
     --hash=sha256:5ef71f855d191a3326fcfbc0d5da835f26b13fbcba60c32c21091c349ffdb571 \
     --hash=sha256:67073e15955400952c6565cc3e707c554a4eea2e428946f7a4c162fab9bd9bcf

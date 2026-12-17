@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# python:3.14-slim (multi-arch index) and uv 0.13.17, both pinned by digest.
-FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e AS builder
+# python:3.15.3-slim (multi-arch index) and uv 0.13.17, both pinned by digest.
+FROM python:3.15.3-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS builder
 COPY --from=ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 /uv /usr/local/bin/uv
 ENV UV_LINK_MODE=copy UV_COMPILE_BYTECODE=1 UV_PYTHON_DOWNLOADS=0 UV_PROJECT_ENVIRONMENT=/opt/venv
 WORKDIR /build
@@ -12,7 +12,7 @@ RUN uv sync --frozen --no-dev --no-editable
 COPY docker/ots-requirements.txt /tmp/ots-requirements.txt
 RUN uv venv /opt/ots && uv pip install --python /opt/ots/bin/python --compile-bytecode --require-hashes -r /tmp/ots-requirements.txt
 
-FROM python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+FROM python:3.15.3-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
 ARG REVISION=unknown
 LABEL org.opencontainers.image.source="https://github.com/unorig-username/sitewatch" \
       org.opencontainers.image.description="Watch websites for changes and keep verifiable archives" \
@@ -22,7 +22,7 @@ LABEL org.opencontainers.image.source="https://github.com/unorig-username/sitewa
 # re-pin the base digest regularly (dependabot) to shrink the gap.
 # Pick up Debian security fixes newer than the pinned base, and drop pip (unused at runtime, vendors a flagged setuptools).
 RUN apt-get update && apt-get -y upgrade && rm -rf /var/lib/apt/lists/* \
-    && rm -rf /usr/local/lib/python3.14/site-packages/pip* /usr/local/bin/pip*
+    && rm -rf /usr/local/lib/python3.15/site-packages/pip* /usr/local/bin/pip*
 RUN groupadd --gid 10001 sitewatch && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin sitewatch
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/ots /opt/ots
