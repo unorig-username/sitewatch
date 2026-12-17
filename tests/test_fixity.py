@@ -33,7 +33,8 @@ def rd(tmp_path):
         caps.append({"key": k, "kept": True, "wacz": {"path": f"{k}/{k}.wacz", "sha256": sha(body)}})
     caps.append({"key": "c", "state": "unchanged", "wacz": None})
     (tmp_path / S2 / "status.json").write_text(json.dumps({"version": 2, "state": "ok", "captures": caps}))
-    (tmp_path / "hashes.log").write_text(f"{sha(b'alpha')}  {S2}/a/a.wacz  2026-01-02T00:00:00Z\n")
+    (tmp_path / "hashes.log").write_text(f"{sha(b'one')}  {S1}/{S1}.wacz  2026-01-01T00:00:00Z\n"
+                                         f"{sha(b'alpha')}  {S2}/a/a.wacz  2026-01-02T00:00:00Z\n")
     return tmp_path
 
 
@@ -72,6 +73,13 @@ def test_hashes_log_disagrees(rd, monkeypatch):
         fh.write(f"{'0' * 64}  {S2}/a/a.wacz  2026-01-03T00:00:00Z\n")  # the latest entry wins
     r, _ = run(rd, monkeypatch=monkeypatch)
     assert r["problems"] == [f"{S2}/a: sha256 differs from hashes.log"]
+
+
+def test_hashes_log_disagrees_v1(rd, monkeypatch):
+    with (rd / "hashes.log").open("a") as fh:
+        fh.write(f"{'0' * 64}  {S1}/{S1}.wacz  2026-01-03T00:00:00Z\n")  # v1 seal logged stamp/<wacz name>
+    r, _ = run(rd, monkeypatch=monkeypatch)
+    assert r["problems"] == [f"{S1}/collections/{S1}/{S1}.wacz: sha256 differs from hashes.log"]
 
 
 def test_bad_path_in_status(rd, monkeypatch):

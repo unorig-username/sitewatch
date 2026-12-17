@@ -88,7 +88,8 @@ def check(runs_dir: Path) -> dict:
                 bad("missing", label, "missing")
                 continue
             res["bytes"] += size
-            logged = log.get(f"{stamp}/{rel}")
+            # v1 seal logged "stamp/<wacz name>"; v2 logs "stamp/<key>/<wacz name>"
+            logged = log.get(f"{stamp}/{rel if st.get('version') == 2 else Path(rel).name}")
             if got != want:
                 bad("mismatched", label, "sha256 differs from status.json")
             elif logged is not None and logged != got:
