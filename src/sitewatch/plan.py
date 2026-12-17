@@ -53,7 +53,7 @@ def check_targets(targets: list[Target]) -> list[Target]:
     if len(targets) > MAX_TARGETS:
         raise ValueError(f"{len(targets)} targets, more than {MAX_TARGETS}")
     for t in targets:
-        if not isinstance(t.url, str) or t.scope not in ("page", "host"):
+        if not isinstance(t.url, str) or t.scope not in ("page", "host") or not isinstance(t.wayback, bool):
             raise ValueError(f"invalid target: {t!r}")
         check_url(t.url)
         lc = t.last_changed
@@ -74,7 +74,8 @@ def fetch_targets(url: str, token: str, http: httpx.Client | None = None) -> lis
                 raise ValueError(f"reply from {url} is too large")
     try:
         found = [
-            Target(t["url"], t["scope"], t.get("uuid"), t.get("title") or "", t.get("last_changed"))
+            # wayback is required: a reply without it cannot say which targets stay off Wayback
+            Target(t["url"], t["scope"], t.get("uuid"), t.get("title") or "", t.get("last_changed"), t["wayback"])
             for t in json.loads(body)["targets"]
         ]
     except (ValueError, KeyError, TypeError, AttributeError):
@@ -82,8 +83,12 @@ def fetch_targets(url: str, token: str, http: httpx.Client | None = None) -> lis
     return check_targets(found)
 
 
-def run_plan(run_dir: Path, targets: list[Target], on_demand: bool, work_dir: Path | None = None) -> int:
-    """work_dir/<stamp> gets the files the crawl container reads, so it never needs /runs."""
+def run_plan(run_dir: Path, targets: list[Target], on_demand: bool, work_dir: Path | None = None,
+             no_wayback: list[Target] | None = None) -> int:
+    """work_dir/<stamp> gets the files the crawl container reads, so it never needs /runs.
+
+    no_wayback: the tagged targets whose URLs or hosts seal must keep off Wayback; None means unknown,
+    and seal then submits nothing. Defaults to the targets' own wayback flags."""
     config = yaml.safe_dump(build_crawl_config(targets), sort_keys=False)
     urls = "".join(t.url + "\n" for t in targets)
     for d in (run_dir, work_dir / run_dir.name) if work_dir else (run_dir,):
@@ -92,6 +97,9 @@ def run_plan(run_dir: Path, targets: list[Target], on_demand: bool, work_dir: Pa
         (d / "urls.txt").write_text(urls)
         if not targets:
             (d / "EMPTY").write_text("")
-    manifest = {"stamp": run_dir.name, "on_demand": on_demand, "targets": [asdict(t) for t in targets]}
+    if no_wayback is None and not on_demand:
+        no_wayback = [t for t in targets if not t.wayback]
+    manifest = {"stamp": run_dir.name, "on_demand": on_demand, "targets": [asdict(t) for t in targets],
+                "no_wayback": None if no_wayback is None else [{"url": t.url, "scope": t.scope} for t in no_wayback]}
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
     return len(targets)
