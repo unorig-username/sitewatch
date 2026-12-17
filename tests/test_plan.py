@@ -429,5 +429,5 @@ def test_history_last_kept_and_bad_entries(tmp_path):
     (runs / "20260103T000000Z" / "status.json").write_text("{not json")
     h = runs_mod.history(runs)
     assert h.attempts == {"k": "20260102T000000Z"}
-    assert h.kept == {"k": {"stamp": "20260101T000000Z", "fingerprint": "f1"}}
+    assert h.kept == {"k": {"stamp": "20260101T000000Z", "fingerprint": "f1", "r2_ok": False}}
     assert h.last_attempt("k", "https://example.com/") == "20260102T000000Z"

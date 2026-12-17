@@ -16,7 +16,7 @@ uv run ruff check
 
 ## Off-site storage
 
-Every run is kept under `/runs`. When R2 is configured, a run is also uploaded to R2 only if it was started on demand, if no earlier run was uploaded, or if a watched page changed since the last uploaded run (or is new since then). Other runs are marked `skipped` in their `status.json` and never get anything uploaded later. A host-scope target signals change only through its one watched URL, so changes elsewhere on that host do not trigger an upload.
+Every run is kept under `/runs`, one WACZ per capture in `/runs/<stamp>/<key>/`. A capture counts as changed when its page-text fingerprint (from `pages.jsonl`) differs from the last kept capture of the same key, or when it has no text. Only a changed capture is kept: it gets a sha256, an OpenTimestamps proof and a `hashes.log` entry, goes to R2 under `runs/<stamp>/<key>/` if its watch is tagged `offsite`, and to the Wayback Machine if it is tagged `wayback` (never on a `no-wayback` host). An unchanged capture has its local WACZ deleted and is recorded as unchanged since the last kept one; a failed crawl is recorded and nothing else. A run with nothing planned leaves no directory.
 
 ## Status page
 

@@ -187,7 +187,7 @@ class History:
 
     attempts: dict[str, str] = field(default_factory=dict)  # key -> stamp of its last attempt (status v2)
     v1_attempts: dict[str, str] = field(default_factory=dict)  # url -> stamp of the last v1 run listing it
-    kept: dict[str, dict] = field(default_factory=dict)  # key -> {"stamp", "fingerprint"} of its last kept capture
+    kept: dict[str, dict] = field(default_factory=dict)  # key -> {"stamp", "fingerprint", "r2_ok"} of its last kept capture
 
     def last_attempt(self, key: str, url: str) -> str | None:
         return max((s for s in (self.attempts.get(key), self.v1_attempts.get(url)) if s), default=None)
@@ -195,7 +195,7 @@ class History:
 
 def history(runs_dir: Path, before: str | None = None) -> History:
     """From each run older than before: status.json version 2 captures (attempted true counts as an attempt;
-    kept true with a str fingerprint is the last kept capture), or for a v1 run every target url of its
+    kept true with a str fingerprint is the last kept capture, r2_ok whether its R2 copy is done or not wanted), or for a v1 run every target url of its
     manifest.json as an attempt."""
     h = History()
     for stamp in stamps(runs_dir, before):  # newest first, so setdefault keeps the latest
@@ -209,7 +209,8 @@ def history(runs_dir: Path, before: str | None = None) -> History:
                 if c.get("attempted") is True:
                     h.attempts.setdefault(k, stamp)
                 if c.get("kept") is True and isinstance(c.get("fingerprint"), str):
-                    h.kept.setdefault(k, {"stamp": stamp, "fingerprint": c["fingerprint"]})
+                    h.kept.setdefault(k, {"stamp": stamp, "fingerprint": c["fingerprint"],
+                                          "r2_ok": _d(c.get("r2")).get("ok") is True})
             continue
         m = _load(runs_dir / stamp / "manifest.json", MANIFEST_CAP)
         if isinstance(m, dict) and m.get("version") is None:
