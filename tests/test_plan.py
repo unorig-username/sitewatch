@@ -182,3 +182,25 @@ def test_targets_response_size_cap(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as e:
         main(["plan", "--runs-dir", str(tmp_path / "runs")])
     assert "too large" in str(e.value)
+
+
+@respx.mock
+@pytest.mark.parametrize("bad", [True, 1.5, "1700000000", -1, 4102444801])
+def test_fetch_targets_rejects_bad_last_changed(bad):
+    from sitewatch.plan import fetch_targets
+
+    t = {"url": "https://example.com/a", "scope": "page", "last_changed": bad}
+    respx.get("http://app/internal/targets").mock(return_value=httpx.Response(200, json={"targets": [t]}))
+    with pytest.raises(ValueError):
+        fetch_targets("http://app/internal/targets", "tok")
+
+
+@respx.mock
+def test_fetch_targets_accepts_int_null_or_missing_last_changed():
+    from sitewatch.plan import fetch_targets
+
+    ts = [{"url": "https://example.com/a", "scope": "page", "last_changed": 1700000000},
+          {"url": "https://example.com/b", "scope": "page", "last_changed": None},
+          {"url": "https://example.com/c", "scope": "page"}]
+    respx.get("http://app/internal/targets").mock(return_value=httpx.Response(200, json={"targets": ts}))
+    assert [t.last_changed for t in fetch_targets("http://app/internal/targets", "tok")] == [1700000000, None, None]

@@ -537,3 +537,100 @@ def test_seal_copy_cap_and_free_space(tmp_path, monkeypatch):
 def test_copy_cap_env():
     assert SealConfig.from_env({}).copy_cap == 10 * 1000**3
     assert SealConfig.from_env({"SEAL_COPY_CAP_BYTES": "5"}).copy_cap == 5
+
+
+def _prior(tmp_path, stamp, urls=URLS, last_changed=None, on_demand=False):
+    """A sealed run with its own stamp, uploaded to R2 unless r2 is None."""
+    global STAMP, P, WACZ
+    old = (STAMP, P, WACZ)
+    STAMP, P, WACZ = stamp, f"runs/{stamp}/", f"{stamp}.wacz"
+    try:
+        d = make_run(tmp_path, urls=urls)
+        m = json.loads((d / "manifest.json").read_text())
+        m["on_demand"] = on_demand
+        for t in m["targets"]:
+            t["last_changed"] = last_changed
+        (d / "manifest.json").write_text(json.dumps(m))
+        return d
+    finally:
+        STAMP, P, WACZ = old
+
+
+def _run_with(tmp_path, prior_stamp="20251231T000000Z", last_changed=None, on_demand=False, urls=URLS, prior_r2=None):
+    """Seal a prior run (R2 baseline), then the current one with the given change info."""
+    f = Fakes(r2=prior_r2)
+    seal(_prior(tmp_path, prior_stamp), CFG, **f.kw())
+    d = make_run(tmp_path, urls=urls)
+    m = json.loads((d / "manifest.json").read_text())
+    m["on_demand"] = on_demand
+    for t in m["targets"]:
+        t["last_changed"] = last_changed
+    (d / "manifest.json").write_text(json.dumps(m))
+    return d, f
+
+
+@respx.mock
+def test_r2_baseline_uploads_first_run(tmp_path):
+    mock_wayback()
+    st = seal(make_run(tmp_path), CFG, **Fakes().kw())
+    assert st["r2_reason"] == "baseline" and st["r2"]["ok"] and not st["r2"].get("skipped")
+
+
+@respx.mock
+def test_r2_skipped_when_no_change(tmp_path):
+    mock_wayback()
+    old = int(__import__("datetime").datetime(2025, 12, 30, tzinfo=__import__("datetime").UTC).timestamp())
+    d, f = _run_with(tmp_path, last_changed=old)
+    n = len(f.keys)
+    st = seal(d, CFG, **f.kw())
+    assert st["r2_reason"] == "no change since 20251231T000000Z"
+    assert st["r2"]["skipped"] is True and st["r2"]["ok"] is True and st["wacz"]["ots_r2"] == "skipped"
+    assert len(f.keys) == n and st["state"] == "ok" and "status_upload" not in st
+    assert (d / f"collections/{STAMP}/{WACZ}").is_file()
+
+
+@respx.mock
+def test_r2_uploaded_when_target_changed(tmp_path):
+    mock_wayback()
+    d, f = _run_with(tmp_path, last_changed=int(__import__("datetime").datetime(2025, 12, 31, 5, tzinfo=__import__("datetime").UTC).timestamp()))
+    st = seal(d, CFG, **f.kw())
+    assert st["r2_reason"] == "changed: 2 target(s)" and P + WACZ in f.keys
+
+
+@respx.mock
+def test_r2_uploaded_when_target_is_new(tmp_path):
+    mock_wayback()
+    d, f = _run_with(tmp_path, last_changed=None, urls=[*URLS, "https://example.com/new"])
+    st = seal(d, CFG, **f.kw())
+    assert st["r2_reason"] == "changed: 1 target(s)" and P + WACZ in f.keys
+
+
+@respx.mock
+def test_r2_uploaded_on_demand(tmp_path):
+    mock_wayback()
+    d, f = _run_with(tmp_path, on_demand=True)
+    st = seal(d, CFG, **f.kw())
+    assert st["r2_reason"] == "on demand" and P + WACZ in f.keys
+
+
+@respx.mock
+def test_r2_failed_prior_upload_does_not_count(tmp_path):
+    mock_wayback()
+    d, f = _run_with(tmp_path, prior_r2=FakeR2(fail_on=".wacz"))
+    st = seal(d, CFG, **{**f.kw(), "r2": FakeR2()})
+    assert st["r2_reason"] == "baseline" and st["r2"]["ok"]
+
+
+@respx.mock
+def test_r2_skipped_run_does_not_become_baseline_and_upgrade_skips_it(tmp_path):
+    mock_wayback()
+    old = int(__import__("datetime").datetime(2025, 12, 30, tzinfo=__import__("datetime").UTC).timestamp())
+    d, f = _run_with(tmp_path, last_changed=old)
+    seal(d, CFG, **f.kw())
+    keys = list(f.keys)
+    f2 = Fakes(upgrade_out="Success! Timestamp complete", r2=f.r2)
+    assert upgrade_stamps(tmp_path, ots=f2.ots, r2=f2.r2, skip="20251231T000000Z") == 1
+    assert f.keys == keys  # nothing for the skipped run went to R2
+    w = json.loads((d / "status.json").read_text())["wacz"]
+    assert (w["ots_state"], w["ots_r2"]) == ("complete", "skipped")
+    assert upgrade_stamps(tmp_path, ots=f2.ots, r2=f2.r2, skip="20251231T000000Z") == 0

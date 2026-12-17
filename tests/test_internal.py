@@ -29,8 +29,8 @@ def test_targets_with_token():
     r = client().get("/internal/targets", headers={"X-Internal-Token": TOKEN})
     assert r.status_code == 200
     assert r.json() == {"targets": [
-        {"url": "https://example.com/a", "scope": "page", "uuid": "u1", "title": "A"},
-        {"url": "https://example.org/", "scope": "host", "uuid": None, "title": ""},
+        {"url": "https://example.com/a", "scope": "page", "uuid": "u1", "title": "A", "last_changed": None},
+        {"url": "https://example.org/", "scope": "host", "uuid": None, "title": "", "last_changed": None},
     ]}
     assert r.headers["x-content-type-options"] == "nosniff" and "no-store" in r.headers["cache-control"]
 

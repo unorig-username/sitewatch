@@ -14,6 +14,10 @@ uv run pytest
 uv run ruff check
 ```
 
+## Off-site storage
+
+Every run is kept under `/runs`. When R2 is configured, a run is also uploaded to R2 only if it was started on demand, if no earlier run was uploaded, or if a watched page changed since the last uploaded run (or is new since then). Other runs are marked `skipped` in their `status.json` and never get anything uploaded later.
+
 ## Status page
 
 ```

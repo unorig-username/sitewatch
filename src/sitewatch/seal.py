@@ -16,7 +16,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from sitewatch import notify, wayback
+from sitewatch import notify, runs, wayback
 
 OtsRunner = Callable[[list[str]], tuple[int, str]]
 Alert = Callable[[str, str, str], None]
@@ -183,6 +183,28 @@ def _put_snapshot(r2: R2, status: Path, prefix: str) -> str:
         return _put(r2, status, prefix + f"status-{_now(compact=True)}.json")
 
 
+def _r2_decision(run_dir: Path, manifest: dict) -> tuple[bool, str]:
+    """Upload this run to R2? Decided from the manifest and earlier runs' local status.json only."""
+    if manifest.get("on_demand"):
+        return True, "on demand"
+    for s in runs.stamps(run_dir.parent, before=run_dir.name):
+        prev = runs.read(run_dir.parent / s)
+        r = prev.raw.get("r2")
+        if not (isinstance(r, dict) and r.get("ok") is True and not r.get("skipped") and r.get("files")):
+            continue  # a failed or skipped run does not count as uploaded
+        try:
+            old = {t.get("url") for t in json.loads((run_dir.parent / s / "manifest.json").read_text())["targets"]}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            old = set()
+        since = datetime.strptime(s, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC).timestamp()
+        n = 0
+        for t in manifest.get("targets", []):
+            lc = t.get("last_changed")
+            n += t.get("url") not in old or (isinstance(lc, int) and not isinstance(lc, bool) and lc > since)
+        return (True, f"changed: {n} target(s)") if n else (False, f"no change since {s}")
+    return True, "baseline"
+
+
 def redact(url: str) -> str:
     p = urlsplit(url)
     return urlunsplit(p._replace(netloc="***@" + p.netloc.rsplit("@", 1)[1])) if "@" in p.netloc else url
@@ -210,11 +232,13 @@ def upgrade_stamps(
                 continue
             st = json.loads(sp.read_text())
             w = st.get("wacz") or {}
+            skipped = (st.get("r2") or {}).get("skipped") is True
+            rr = None if skipped else r2  # a run skipped for R2 never gets anything uploaded later
             state, path = w.get("ots_state"), w.get("path")
             name = Path(path).name + ".ots" if state == "error" and isinstance(path, str) else w.get("ots")
             if not isinstance(name, str) or not isinstance(path, str) or Path(name).name != name:
                 continue
-            if state not in ("pending", "error") and not (state == "complete" and w.get("ots_r2") != "uploaded"):
+            if state not in ("pending", "error") and not (state == "complete" and w.get("ots_r2") not in ("uploaded", "skipped")):
                 continue
             ots_f, wacz_f = d / Path(path).parent / name, d / path
             if any(f.is_symlink() or not f.resolve().is_relative_to(d.resolve()) for f in (ots_f, wacz_f)):
@@ -226,17 +250,17 @@ def upgrade_stamps(
                 rc, _ = ots(["stamp", str(wacz_f)])
                 if rc != 0 or not ots_f.is_file():
                     continue
-                w.update(ots=name, ots_state="pending", ots_r2="pending")
+                w.update(ots=name, ots_state="pending", ots_r2="skipped" if skipped else "pending")
                 w.pop("ots_error", None)
-                if r2:
+                if rr:
                     try:
-                        _put(r2, ots_f, f"runs/{d.name}/{name}")
+                        _put(rr, ots_f, f"runs/{d.name}/{name}")
                         w["ots_r2"] = "uploaded"
                     except Exception as e:  # noqa: BLE001
                         print(f"sitewatch: upload of retried proof failed: {_err(e)}", file=sys.stderr)
                 write_status(d, st)
-                if r2:
-                    _put_snapshot(r2, sp, f"runs/{d.name}/")
+                if rr:
+                    _put_snapshot(rr, sp, f"runs/{d.name}/")
                 continue
             if not ots_f.is_file():
                 continue
@@ -244,18 +268,18 @@ def upgrade_stamps(
                 _, out = ots(["upgrade", str(ots_f)])
                 if "Timestamp complete" not in out:
                     continue
-                w["ots_state"], w["ots_r2"] = "complete", "pending"
+                w["ots_state"], w["ots_r2"] = "complete", "skipped" if skipped else "pending"
                 n += 1
-            if r2:
+            if rr:
                 prefix = f"runs/{d.name}/"
                 try:
-                    _put(r2, ots_f, prefix + name + ".complete")
+                    _put(rr, ots_f, prefix + name + ".complete")
                     w["ots_r2"] = "uploaded"
                 except Exception as e:  # noqa: BLE001
                     print(f"sitewatch: upload of upgraded proof failed: {_err(e)}", file=sys.stderr)
             write_status(d, st)
-            if r2:
-                _put_snapshot(r2, sp, f"runs/{d.name}/")
+            if rr:
+                _put_snapshot(rr, sp, f"runs/{d.name}/")
         except Exception as e:  # noqa: BLE001, one bad old run must not stop the others
             print(f"sitewatch: upgrade of {d.name} failed: {_err(e)}", file=sys.stderr)
     return n
@@ -409,6 +433,11 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
     prefix = f"runs/{stamp}/"
     st["r2"] = {"prefix": prefix, "ok": False, "error": cfg.r2_problem, "files": {}}
     if r2:
+        upload, st["r2_reason"] = _r2_decision(run_dir, manifest)
+        if not upload:
+            st["r2"].update(ok=True, error=None, skipped=True)
+            st["wacz"]["ots_r2"] = "skipped"
+    if r2 and not st["r2"].get("skipped"):
         red = dict(manifest, targets=[dict(t, url=redact(t.get("url", ""))) for t in manifest.get("targets", [])])
         red_f = run_dir / ".manifest.r2.json"
         _write(red_f, json.dumps(red, indent=2))
@@ -509,7 +538,7 @@ def seal(
         except Exception as e:  # noqa: BLE001, the ping URL is a secret, so only the error type is kept
             nt["heartbeat"] = f"error: {type(e).__name__}"
     # always leave a write-once status snapshot in R2, failed runs included
-    if r2 and st["state"] != "empty":
+    if r2 and st["state"] != "empty" and not (st["r2"] or {}).get("skipped"):
         st["status_upload"] = "pending"
         write_status(run_dir, st)
         try:

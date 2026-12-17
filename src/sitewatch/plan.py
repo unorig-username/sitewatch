@@ -26,6 +26,7 @@ def build_crawl_config(targets: list[Target], page_limit: int = 300) -> dict:
 
 
 MAX_TARGETS = 500
+MAX_EPOCH = 4102444800  # 2100-01-01, anything later is not a real change time
 MAX_TARGETS_BYTES = 2 * 1024 * 1024
 
 
@@ -56,6 +57,9 @@ def check_targets(targets: list[Target]) -> list[Target]:
         if not isinstance(t.url, str) or t.scope not in ("page", "host"):
             raise ValueError(f"invalid target: {t!r}")
         check_url(t.url)
+        lc = t.last_changed
+        if lc is not None and (not isinstance(lc, int) or isinstance(lc, bool) or not 0 <= lc <= MAX_EPOCH):
+            raise ValueError(f"invalid last_changed for {t.url!r}")
     return targets
 
 
@@ -70,7 +74,10 @@ def fetch_targets(url: str, token: str, http: httpx.Client | None = None) -> lis
             if len(body) > MAX_TARGETS_BYTES:
                 raise ValueError(f"reply from {url} is too large")
     try:
-        found = [Target(t["url"], t["scope"], t.get("uuid"), t.get("title") or "") for t in json.loads(body)["targets"]]
+        found = [
+            Target(t["url"], t["scope"], t.get("uuid"), t.get("title") or "", t.get("last_changed"))
+            for t in json.loads(body)["targets"]
+        ]
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ValueError(f"unexpected reply from {url}") from None
     return check_targets(found)

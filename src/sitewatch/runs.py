@@ -122,7 +122,8 @@ class RunStatus:
         if not isinstance(r, dict):
             return None
         files = _d(r.get("files"))
-        return {"ok": r.get("ok") is True, "error": _s(r.get("error")),
+        return {"ok": r.get("ok") is True, "skipped": r.get("skipped") is True, "reason": _s(self.raw.get("r2_reason")),
+                "error": _s(r.get("error")),
                 "files": [(_s(k, 200), _s(v, 50)) for k, v in list(files.items())[:R2_FILES_CAP]]}
 
     @property

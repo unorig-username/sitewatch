@@ -27,6 +27,7 @@ class Target:
     scope: Literal["page", "host"]
     uuid: str | None
     title: str
+    last_changed: int | None = None  # changedetection epoch seconds
 
 
 class CDClient:
@@ -52,7 +53,9 @@ class CDClient:
         found: dict[str, Target] = {}
         for tag, scope in (("archive", "page"), ("archive-site", "host")):
             for w in self.watches(tag):
-                found[w["url"]] = Target(w["url"], scope, w.get("uuid"), w.get("title") or "")
+                lc = w.get("last_changed")
+                lc = lc if isinstance(lc, int) and not isinstance(lc, bool) and lc >= 0 else None
+                found[w["url"]] = Target(w["url"], scope, w.get("uuid"), w.get("title") or "", lc)
         return sorted(found.values(), key=lambda t: t.url)
 
     def history(self, uuid: str) -> list[str]:

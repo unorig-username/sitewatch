@@ -13,7 +13,7 @@
 <tr><th>OpenTimestamps</th><td>{{ w.ots_state }}{% if w.restamped %} (restamped){% endif %}</td></tr>
 {% for k, v in run.extras %}<tr><th>{{ k }}</th><td>{{ v }}</td></tr>
 {% endfor %}
-{% if run.r2 %}<tr><th>R2</th><td>{{ "ok" if run.r2.ok else "not ok" }}{% if run.r2.error %}: {{ run.r2.error }}{% endif %}
+{% if run.r2 %}<tr><th>R2</th><td>{{ "skipped" if run.r2.skipped else "ok" if run.r2.ok else "not ok" }}{% if run.r2.reason %} ({{ run.r2.reason }}){% endif %}{% if run.r2.error %}: {{ run.r2.error }}{% endif %}
 {% for n, st in run.r2.files %}<br><span class="mono">{{ n }}</span>: {{ st }}{% endfor %}</td></tr>{% endif %}
 </table>
 

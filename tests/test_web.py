@@ -259,3 +259,9 @@ def test_replay_assets_cacheable_and_unicode_digits(rd):
     assert c.get("/replay/ui.js").headers["cache-control"] == "public, max-age=86400"
     assert c.get("/replay/nope.js").headers["cache-control"] == "private, no-store"
     assert not runs.valid_stamp("\u0662" * 8 + "T000000Z")
+
+
+def test_run_page_shows_r2_skipped(rd):
+    mk(rd, "20261201T000000Z", r2={"ok": True, "skipped": True, "files": {}}, r2_reason="no change since 20261130T000000Z")
+    t = client(rd).get("/run/20261201T000000Z").text
+    assert "skipped (no change since 20261130T000000Z)" in t and "not ok" not in t
