@@ -24,11 +24,12 @@ def test_archive_targets_merges_tags(client):
         json={
             "archive": {"u1": watch("u1", "https://example.com/a"), "u2": watch("u2", "https://example.com")},
             "archive-site": {"u2": watch("u2", "https://example.com")},
+            "no-wayback": {"u1": watch("u1", "https://example.com/a")},
         }[req.url.params["tag"]],
     )
     assert client.archive_targets() == [
         Target("https://example.com", "host", "u2", ""),
-        Target("https://example.com/a", "page", "u1", ""),
+        Target("https://example.com/a", "page", "u1", "", wayback=False),
     ]
     assert route.calls[0].request.headers["x-api-key"] == "key"
 
@@ -114,3 +115,12 @@ def test_archive_targets_last_changed_out_of_range_is_none():
 
     got = [t.last_changed for t in C("http://cd", "k").archive_targets()]
     assert got == [5, None, None, None, None, None, None]
+
+
+@respx.mock
+def test_archive_targets_fails_when_no_wayback_lookup_fails(client):
+    route = respx.get(f"{BASE}/api/v1/watch")
+    route.side_effect = lambda req: (httpx.Response(500, text="boom") if req.url.params["tag"] == "no-wayback"
+                                     else httpx.Response(200, json={"u1": watch("u1", "https://example.com/a")}))
+    with pytest.raises(CDError):
+        client.archive_targets()

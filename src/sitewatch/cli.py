@@ -6,7 +6,7 @@ from pathlib import Path
 
 import httpx
 
-from sitewatch.cd import CDClient
+from sitewatch.cd import CDClient, Target
 from sitewatch.plan import check_targets, fetch_targets, run_plan, targets_from_env
 from sitewatch.runctx import resolve_run_dir
 from sitewatch.seal import SealConfig, seal
@@ -16,16 +16,27 @@ def _plan(args: argparse.Namespace) -> int:
     run_dir = resolve_run_dir(Path(args.runs_dir))
     override = os.environ.get("ARCHIVE_URLS", "")
     targets_url = os.environ.get("TARGETS_URL", "")
+
+    def tagged() -> list[Target]:
+        if targets_url:
+            return fetch_targets(targets_url, os.environ["INTERNAL_TOKEN"])
+        # dev only: the archive Job uses TARGETS_URL and holds no changedetection key
+        return check_targets(CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"]).archive_targets())
+
+    no_wayback = None
     try:
         if override.strip():
             targets = targets_from_env(override)
-        elif targets_url:
-            targets = fetch_targets(targets_url, os.environ["INTERNAL_TOKEN"])
-        else:  # dev only: the archive Job uses TARGETS_URL and holds no changedetection key
-            targets = check_targets(CDClient(os.environ["CD_URL"], os.environ["CD_API_KEY"]).archive_targets())
+            try:  # typed URLs on a no-wayback target's host must stay off Wayback too
+                no_wayback = [t for t in tagged() if not t.wayback]
+            except Exception as e:  # noqa: BLE001, unknown list: seal then submits nothing to Wayback
+                print(f"sitewatch: no-wayback list unavailable, Wayback off for this run: {e}", file=sys.stderr)
+        else:
+            targets = tagged()
     except (ValueError, httpx.HTTPError) as e:
         sys.exit(f"sitewatch: {e}")
-    n = run_plan(run_dir, targets, on_demand=bool(override.strip()), work_dir=Path(os.environ.get("WORK_DIR") or "/work"))
+    n = run_plan(run_dir, targets, on_demand=bool(override.strip()),
+                 work_dir=Path(os.environ.get("WORK_DIR") or "/work"), no_wayback=no_wayback)
     print(f"planned {n} target(s) in {run_dir}")
     return 0
 

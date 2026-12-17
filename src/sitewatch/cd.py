@@ -31,6 +31,7 @@ class Target:
     uuid: str | None
     title: str
     last_changed: int | None = None  # changedetection epoch seconds
+    wayback: bool = True  # False: tagged no-wayback, never submitted to web.archive.org
 
 
 class CDClient:
@@ -54,11 +55,13 @@ class CDClient:
 
     def archive_targets(self) -> list[Target]:
         found: dict[str, Target] = {}
+        # Same tag filter as archive/archive-site; an API error here fails the whole call (fail closed).
+        no_wb = {w["url"] for w in self.watches("no-wayback")}
         for tag, scope in (("archive", "page"), ("archive-site", "host")):
             for w in self.watches(tag):
                 lc = w.get("last_changed")
                 lc = lc if isinstance(lc, int) and not isinstance(lc, bool) and 0 <= lc <= MAX_EPOCH else None
-                found[w["url"]] = Target(w["url"], scope, w.get("uuid"), w.get("title") or "", lc)
+                found[w["url"]] = Target(w["url"], scope, w.get("uuid"), w.get("title") or "", lc, w["url"] not in no_wb)
         return sorted(found.values(), key=lambda t: t.url)
 
     def history(self, uuid: str) -> list[str]:

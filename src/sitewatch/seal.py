@@ -233,6 +233,36 @@ def redact(url: str) -> str:
     return urlunsplit(p._replace(netloc="***@" + p.netloc.rsplit("@", 1)[1])) if "@" in p.netloc else url
 
 
+NO_WAYBACK = "excluded (no-wayback)"
+
+
+def _no_wayback_rules(manifest: dict) -> list[tuple[str, str]] | None:
+    """(url, scope) pairs kept off Wayback; None when the manifest cannot say, and then nothing is submitted."""
+    try:
+        rules = [(t["url"], t["scope"]) for t in manifest["no_wayback"]]
+        for t in manifest["targets"]:
+            if not isinstance(t["wayback"], bool):
+                return None
+            if not t["wayback"]:
+                rules.append((t["url"], t["scope"]))
+    except (KeyError, TypeError, AttributeError):
+        return None
+    return rules if all(isinstance(u, str) and s in ("page", "host") for u, s in rules) else None
+
+
+def _host(u: str) -> str:
+    return (urlsplit(u).hostname or "").removeprefix("www.")
+
+
+def _excluded(u: str, rules: list[tuple[str, str]]) -> bool:
+    """Same page (scheme, www., trailing slash ignored), or any page on a host-scope rule's host."""
+    key = lambda x: (_host(x), urlsplit(x).path.rstrip("/"), urlsplit(x).query)
+    try:
+        return any(key(u) == key(r) or (s == "host" and _host(u) == _host(r)) for r, s in rules)
+    except ValueError:
+        return True  # unparseable: keep it off Wayback
+
+
 def upgrade_stamps(
     runs_dir: Path,
     *,
@@ -465,6 +495,8 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
             st["wacz"]["ots_r2"] = "skipped"
     if r2 and not st["r2"].get("skipped"):
         red = dict(manifest, targets=[dict(t, url=redact(t.get("url", ""))) for t in manifest.get("targets", [])])
+        rules = _no_wayback_rules(manifest)
+        red["no_wayback"] = None if rules is None else [dict(t, url=redact(t["url"])) for t in manifest["no_wayback"]]
         red_f = run_dir / ".manifest.r2.json"
         _write(red_f, json.dumps(red, indent=2))
         files = [(wacz, wacz.name), (sha_f, sha_f.name), (ots_f, ots_f.name) if ots_ok else None, (red_f, "manifest.json")]
@@ -486,10 +518,15 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
     run_ts = "".join(c for c in stamp if c.isdigit())[:14]
     deadline = clock() + cfg.seal_deadline_s
     submitted = 0
+    rules = _no_wayback_rules(manifest)
     for u in (run_dir / "urls.txt").read_text().split():
         wb = {"status": "skipped", "url": None, "message": "not configured", "existing": False}
         if "@" in urlsplit(u).netloc:
             wb["message"] = "credentials in URL"
+        elif rules is None:
+            wb["message"] = "no-wayback list unreadable"
+        elif _excluded(u, rules):
+            wb["message"] = NO_WAYBACK
         elif not cfg.ia_ready:
             pass
         elif clock() >= deadline:
@@ -522,7 +559,9 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
         save()
 
     good = st["r2"]["ok"] and ots_ok and st["crawl_exit"] == 0 and not st["wacz_changed"]
-    good = good and all(p["crawled"] and p["wayback"]["status"] == "success" for p in st["pages"])
+    good = good and all(
+        p["crawled"] and (p["wayback"]["status"] == "success" or p["wayback"]["message"] == NO_WAYBACK) for p in st["pages"]
+    )
     st["state"] = "ok" if good else "partial"
 
 
