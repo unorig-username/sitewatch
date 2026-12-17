@@ -914,3 +914,13 @@ def test_scheduled_no_wayback_only_watch_host_skipped(tmp_path):
     st = seal(d, CFG, **Fakes().kw())
     assert _submitted(respx.routes[0]) == ["https://example.org/"]
     assert st["pages"][0]["wayback"]["message"] == "excluded (no-wayback)" and st["state"] == "ok"
+
+
+def test_excluded_covers_idna2008_form_of_excluded_host():
+    from sitewatch.seal import _excluded
+
+    hosts = ["straße.example"]  # IDNA2003 maps to strasse.example; browsers and Wayback use xn--strae-oqa.example
+    assert _excluded("https://xn--strae-oqa.example/p", hosts)
+    assert _excluded("https://strasse.example/p", hosts)
+    assert _excluded("https://www.straße.example/", hosts)
+    assert not _excluded("https://example.org/", hosts)

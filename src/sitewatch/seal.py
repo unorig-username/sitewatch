@@ -15,6 +15,7 @@ from typing import Protocol
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
+import idna
 
 from sitewatch import notify, runs, wayback
 from sitewatch.plan import MAX_TARGETS_BYTES
@@ -253,25 +254,30 @@ def _no_wayback_rules(manifest: dict) -> list[str] | None:
     return hosts if all(isinstance(h, str) for h in hosts) else None
 
 
-def _norm_host(h: str) -> str | None:
-    """Lowercase ASCII (IDNA) host without trailing dots or a leading www.; None when it cannot be encoded."""
+def _norm_hosts(h: str) -> set[str] | None:
+    """Lowercase ASCII hosts without trailing dots or a leading www., in both IDNA2003 (Python's codec) and
+    IDNA2008/UTS46 (what browsers and Wayback use) forms; None when either cannot be encoded."""
     h = unquote(h).rstrip(".")
     try:
-        h = h.encode("idna").decode("ascii").lower()
-    except UnicodeError:
+        forms = {h.encode("idna").decode("ascii").lower(), idna.encode(h, uts46=True).decode("ascii").lower()}
+    except (UnicodeError, idna.IDNAError):
         return None
-    return h.removeprefix("www.") or None
+    forms = {f.removeprefix("www.") for f in forms}
+    return None if "" in forms else forms
 
 
 def _excluded(u: str, hosts: list[str]) -> bool:
     """u's host equals, or is a subdomain of, an excluded host. Whole hosts only: paths never matter."""
     try:
-        hu = _norm_host(urlsplit(u).hostname or "")
+        hu = _norm_hosts(urlsplit(u).hostname or "")
     except ValueError:
         return True  # unparseable: keep it off Wayback
     if hu is None:
         return True
-    return any(hr is None or hu == hr or hu.endswith("." + hr) for hr in map(_norm_host, hosts))
+    for hr in map(_norm_hosts, hosts):
+        if hr is None or any(a == b or a.endswith("." + b) for a in hu for b in hr):
+            return True
+    return False
 
 
 def upgrade_stamps(
