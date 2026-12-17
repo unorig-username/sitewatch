@@ -251,6 +251,20 @@ def test_fingerprint(tmp_path):
     assert fingerprint(tmp_path / "pages.jsonl", extra) != base  # a non-seed page change is a change
 
 
+def test_fingerprint_ignores_relative_times(tmp_path):
+    from sitewatch.seal import fingerprint
+
+    def fp(text):
+        p = tmp_path / "pages.jsonl"
+        p.write_text(json.dumps({"url": "https://example.com/", "text": text}) + "\n")
+        return fingerprint(p)
+
+    base = fp("Launched 89 months ago\n710 hrs ago - A post\nposted an hour ago, just now")
+    assert fp("Launched 90 months ago\n1013 hrs ago - A post\nposted 2 hours ago, Just Now") == base
+    assert fp("Launched 90 months ago\n1013 hrs ago - Another post\nposted 2 hours ago, just now") != base
+    assert fp("3 days") != fp("4 days")  # a number without "ago" is content
+
+
 @respx.mock
 def test_no_text_counts_as_changed_every_time(tmp_path):
     respx.get(HC).mock(return_value=httpx.Response(200))

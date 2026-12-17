@@ -1,6 +1,5 @@
 import hashlib
 import json
-import os
 
 import httpx
 import pytest
@@ -108,27 +107,6 @@ def test_usage_alert_retried_when_send_fails(rd, monkeypatch):
     assert fx.fixity(rd, apprise_url=None)["alerted_level"] == 0
 
 
-def test_sweep_scratch(tmp_path):
-    s = tmp_path / "scratch"
-    s.mkdir()
-    for n in ("old", "new"):
-        (s / n / "deep").mkdir(parents=True)
-    keep = tmp_path / "keep"
-    keep.mkdir()
-    (keep / "f").write_text("x")
-    (s / "old" / "deep" / "link").symlink_to(keep)
-    (s / "oldlink").symlink_to(keep)
-    now = 10 * 86400.0
-    os.utime(s / "old", (now - 2 * 86400, now - 2 * 86400))
-    os.utime(s / "new", (now - 3600, now - 3600))
-    os.utime(s / "oldlink", (0, 0), follow_symlinks=False)
-    assert fx.sweep(s, now) == ["old"]
-    assert sorted(p.name for p in s.iterdir()) == ["new", "oldlink"]
-    assert (keep / "f").read_text() == "x"
-    s2 = tmp_path / "s2"
-    s2.symlink_to(s)
-    assert fx.sweep(s2, now) == []
-
 
 @respx.mock
 def test_cli_exit_and_heartbeat(rd, monkeypatch, capsys):
@@ -141,6 +119,6 @@ def test_cli_exit_and_heartbeat(rd, monkeypatch, capsys):
     assert "3/3 ok" in capsys.readouterr().out
     (rd / S2 / "a" / "a.wacz").write_bytes(b"x")
     with pytest.raises(SystemExit) as e:
-        main(["fixity", "--runs-dir", str(rd), "--scratch-dir", str(rd / "nope")])
+        main(["fixity", "--runs-dir", str(rd)])
     assert e.value.code == 1 and fail.called
     assert HC not in capsys.readouterr().out

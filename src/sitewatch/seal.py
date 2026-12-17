@@ -197,6 +197,12 @@ def redact(url: str) -> str:
 
 
 NO_WAYBACK = "excluded (no-wayback)"
+# "710 hrs ago", "Launched 89 months ago", "an hour ago", "just now": re-rendered on every visit, not content.
+RELATIVE_TIME = re.compile(
+    r"\b(?:\d+|an?)\s*(?:s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?|mo|mos|months?"
+    r"|y|yrs?|years?)\s+ago\b|\bjust now\b",
+    re.IGNORECASE,
+)
 
 
 def _no_wayback_rules(manifest: dict) -> list[str] | None:
@@ -406,8 +412,9 @@ def _crawled_urls(*files: Path) -> set[str]:
 
 
 def fingerprint(*files: Path) -> str | None:
-    """sha256 over the sorted (url without trailing slash, sha256 of whitespace-collapsed text) pairs of the
-    capped page lists; None when they have no readable text, which counts as changed."""
+    """sha256 over the sorted (url without trailing slash, sha256 of normalised text) pairs of the capped page
+    lists; None when they have no readable text, which counts as changed. Normalised: relative times removed,
+    whitespace collapsed."""
     try:
         lines = _read_pages(files)
     except OSError:
@@ -416,7 +423,7 @@ def fingerprint(*files: Path) -> str | None:
     for line in lines:
         try:
             rec = json.loads(line)
-            u, text = rec.get("url"), " ".join(rec.get("text").split())
+            u, text = rec.get("url"), " ".join(RELATIVE_TIME.sub(" ", rec.get("text")).split())
         except Exception:  # noqa: BLE001, S112, header lines and pages without text
             continue
         if isinstance(u, str) and u and text:

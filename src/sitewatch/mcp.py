@@ -201,7 +201,8 @@ def build(settings, launcher: jobs.Launcher, user: Callable[[Request], str | Non
     @tool(WRITE, "Archive now: crawl and seal, whatever the schedule. A URL that matches a watch is captured as "
                  "that watch, with its tags; any other URL is kept locally and sent to the Wayback "
                  "Machine (never off-site, and never to a no-wayback host). With no urls, every watch tagged archive "
-                 "or archive-site, manual ones included. Only changed captures are kept; an unchanged one is recorded "
+                 "or archive-site, manual ones included, as many as fit in one run (most overdue first; start it again for "
+                 "the rest). Only changed captures are kept; an unchanged one is recorded "
                  "as unchanged since the last kept capture. Limited to one start every two minutes; returns the Job "
                  "name for run_status.")
     def archive_now(ctx: Context, urls: list[str] | None = None) -> dict:

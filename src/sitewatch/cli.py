@@ -72,8 +72,7 @@ def _fixity(args: argparse.Namespace) -> int:
     from sitewatch.fixity import fixity
 
     env = os.environ
-    r = fixity(Path(args.runs_dir), scratch=Path(args.scratch_dir) if args.scratch_dir else None,
-               apprise_url=env.get("APPRISE_URL") or None, hc_ping_url=env.get("HC_PING_URL") or None)
+    r = fixity(Path(args.runs_dir), apprise_url=env.get("APPRISE_URL") or None, hc_ping_url=env.get("HC_PING_URL") or None)
     print(f"fixity: {r['ok']}/{r['checked']} ok, {r['missing']} missing, {r['mismatched']} mismatched, "
           f"volume {r['usage_pct']}% used")
     return 1 if r["missing"] or r["mismatched"] else 0
@@ -130,9 +129,8 @@ def main(argv: list[str] | None = None) -> None:
     sl = sub.add_parser("seal", help="hash, timestamp, upload and submit this run")
     sl.add_argument("--runs-dir", default="/runs")
     sl.set_defaults(fn=_seal)
-    fx = sub.add_parser("fixity", help="re-hash kept WACZs, watch volume use, sweep stale scratch")
+    fx = sub.add_parser("fixity", help="re-hash kept WACZs and watch volume use")
     fx.add_argument("--runs-dir", default="/runs")
-    fx.add_argument("--scratch-dir", default=None, help="remove subdirectories older than 24 h here")
     fx.set_defaults(fn=_fixity)
     sv = sub.add_parser("serve", help="serve the status page, replay and MCP endpoint")
     sv.add_argument("--host", default="127.0.0.1")

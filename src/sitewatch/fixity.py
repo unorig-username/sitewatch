@@ -1,4 +1,4 @@
-"""Long-term storage care: re-hash every kept WACZ, watch the runs volume fill, sweep dead crawl scratch."""
+"""Long-term storage care: re-hash every kept WACZ, watch the runs volume fill."""
 
 import hashlib
 import json
@@ -15,7 +15,6 @@ from sitewatch.seal import UnsafePath, _now, _open_crawl, _write
 
 PROBLEMS_CAP = 50
 LEVELS = (80, 50)  # usage percentages that send one email each time they are crossed upward
-SCRATCH_AGE_S = 24 * 3600
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -107,33 +106,15 @@ def usage_pct(runs_dir: Path) -> float | None:
     return round(100 * u.used / u.total, 1) if u.total else None
 
 
-def sweep(scratch: Path, now: float) -> list[str]:
-    """Remove subdirectories of scratch older than a day (a run that died); returns their names."""
-    if scratch.is_symlink() or not scratch.is_dir():
-        return []
-    gone = []
-    with os.scandir(scratch) as it:
-        for e in it:
-            # shortcut: a run is judged by its top directory's mtime; fine while runs end within the seal deadline (3 h)
-            if e.is_dir(follow_symlinks=False) and now - e.stat(follow_symlinks=False).st_mtime > SCRATCH_AGE_S:
-                try:
-                    shutil.rmtree(e.path)  # fd-based on Linux: never follows a symlink inside
-                    gone.append(e.name)
-                except OSError as err:
-                    print(f"sitewatch: could not remove scratch {e.name}: {type(err).__name__}", file=sys.stderr)
-    return gone
-
 
 def fixity(
     runs_dir: Path,
     *,
-    scratch: Path | None = None,
     apprise_url: str | None = None,
     hc_ping_url: str | None = None,
     alert: Callable[[str, str, str], None] = notify.apprise,
     clock: Callable[[], float] = time.time,
 ) -> dict:
-    swept = sweep(scratch, clock()) if scratch else []
     res = {"time": _now()} | check(runs_dir)
     res["usage_pct"] = pct = usage_pct(runs_dir)
     prev = runs._load(runs_dir / "fixity.json")
@@ -160,8 +141,6 @@ def fixity(
                                        f"The runs volume passed {level}% use ({pct}%)."):
         level = prev_level
     res["alerted_level"] = level
-    if swept:
-        print(f"sitewatch: removed {len(swept)} stale scratch dir(s): {' '.join(swept)}")
 
     tmp = runs_dir / ".fixity.json.tmp"
     _write(tmp, json.dumps(res, indent=2))
