@@ -19,13 +19,25 @@ def build_crawl_config(targets: list[Target], page_limit: int = 300) -> dict:
         "pageLoadTimeout": 90,
         "behaviors": "autoscroll",
         "pageLimit": page_limit,
+        # Bound one run: seal and the Job deadline in the CronJob assume these.
+        "sizeLimit": 10 * 1000**3,
+        "timeLimit": 5400,
     }
 
 
+MAX_TARGETS = 500
+MAX_TARGETS_BYTES = 2 * 1024 * 1024
+
+
 def check_url(u: str) -> str:
-    parts = urlsplit(u)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
-        raise ValueError(f"invalid archive URL (need http/https): {u!r}")
+    bad = any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in u)
+    try:
+        parts = urlsplit(u)
+        ok = parts.scheme in ("http", "https") and bool(parts.hostname)
+    except ValueError:
+        ok = False
+    if bad or not ok:
+        raise ValueError(f"invalid archive URL (need http/https and a host): {u!r}")
     return u
 
 
@@ -34,10 +46,12 @@ def targets_from_env(value: str) -> list[Target]:
     for u in (x.strip() for x in value.split(",")):
         if u and check_url(u) not in urls:
             urls.append(u)
-    return [Target(u, "page", None, "") for u in urls]
+    return check_targets([Target(u, "page", None, "") for u in urls])
 
 
 def check_targets(targets: list[Target]) -> list[Target]:
+    if len(targets) > MAX_TARGETS:
+        raise ValueError(f"{len(targets)} targets, more than {MAX_TARGETS}")
     for t in targets:
         if not isinstance(t.url, str) or t.scope not in ("page", "host"):
             raise ValueError(f"invalid target: {t!r}")
@@ -47,11 +61,16 @@ def check_targets(targets: list[Target]) -> list[Target]:
 
 def fetch_targets(url: str, token: str, http: httpx.Client | None = None) -> list[Target]:
     """Targets from sitewatch-app's internal listener, so the archive Job never talks to changedetection."""
-    r = (http or httpx.Client(timeout=60)).get(url, headers={"X-Internal-Token": token})
-    if not r.is_success:
-        raise ValueError(f"{url} returned HTTP {r.status_code}")
+    body = b""
+    with (http or httpx.Client(timeout=60)).stream("GET", url, headers={"X-Internal-Token": token}) as r:
+        if not r.is_success:
+            raise ValueError(f"{url} returned HTTP {r.status_code}")
+        for chunk in r.iter_bytes():
+            body += chunk
+            if len(body) > MAX_TARGETS_BYTES:
+                raise ValueError(f"reply from {url} is too large")
     try:
-        found = [Target(t["url"], t["scope"], t.get("uuid"), t.get("title") or "") for t in r.json()["targets"]]
+        found = [Target(t["url"], t["scope"], t.get("uuid"), t.get("title") or "") for t in json.loads(body)["targets"]]
     except (ValueError, KeyError, TypeError, AttributeError):
         raise ValueError(f"unexpected reply from {url}") from None
     return check_targets(found)

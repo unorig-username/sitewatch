@@ -472,3 +472,68 @@ def test_seal_refuses_symlinked_dir_in_crawl_dir(tmp_path):
 def test_seal_crawl_dir_from_env():
     assert SealConfig.from_env({"CRAWL_DIR": "/crawl"}).crawl_dir == Path("/crawl")
     assert SealConfig.from_env({}).crawl_dir is None
+
+
+def _crawl_cfg(crawl, **kw):
+    return CFG.__class__(**{**CFG.__dict__, "crawl_dir": crawl, "hc_ping_url": None, **kw})
+
+
+def _seal_bounded(d, cfg):
+    """seal in a thread: a FIFO must make it fail, never hang."""
+    import threading
+
+    out = {}
+    t = threading.Thread(target=lambda: out.update(st=seal(d, cfg, **Fakes().kw())), daemon=True)
+    t.start()
+    t.join(10)
+    assert not t.is_alive(), "seal hung"
+    return out["st"]
+
+
+@pytest.mark.parametrize("name", [f"collections/{STAMP}/{WACZ}", "crawl.exit"])
+def test_seal_refuses_fifo_in_crawl_dir(tmp_path, name):
+    import os
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    d = make_run(runs)
+    crawl = make_crawl(tmp_path, d)
+    (crawl / STAMP / name).unlink()
+    os.mkfifo(crawl / STAMP / name)
+    st = _seal_bounded(d, _crawl_cfg(crawl))
+    assert st["state"] == "failed" and "regular file" in st["error"]
+
+
+def test_seal_refuses_sparse_wacz(tmp_path):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    d = make_run(runs)
+    crawl = make_crawl(tmp_path, d)
+    with (crawl / STAMP / "collections" / STAMP / WACZ).open("r+b") as fh:
+        fh.truncate(20 << 20)
+    st = seal(d, _crawl_cfg(crawl), **Fakes().kw())
+    assert st["state"] == "failed" and "sparse" in st["error"]
+    assert not (d / "collections" / STAMP / WACZ).exists()
+
+
+def test_seal_copy_cap_and_free_space(tmp_path, monkeypatch):
+    import shutil
+
+    from sitewatch import seal as seal_mod
+
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    d = make_run(runs)
+    crawl = make_crawl(tmp_path, d)
+    st = seal(d, _crawl_cfg(crawl, copy_cap=100), **Fakes().kw())
+    assert st["state"] == "failed" and "over 100 bytes" in st["error"]
+    real = shutil.disk_usage
+    monkeypatch.setattr(seal_mod.shutil, "disk_usage", lambda p: real(p)._replace(free=10**9))
+    st = seal(d, _crawl_cfg(crawl), **Fakes().kw())
+    assert st["state"] == "failed" and "free space" in st["error"]
+    assert not (d / "collections" / STAMP / WACZ).exists()
+
+
+def test_copy_cap_env():
+    assert SealConfig.from_env({}).copy_cap == 10 * 1000**3
+    assert SealConfig.from_env({"SEAL_COPY_CAP_BYTES": "5"}).copy_cap == 5

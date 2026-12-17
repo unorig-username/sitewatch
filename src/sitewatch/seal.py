@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -21,7 +22,9 @@ OtsRunner = Callable[[list[str]], tuple[int, str]]
 Alert = Callable[[str, str, str], None]
 SUBMIT_GAP_S = 15
 PAGES_CAP = 50 * 1024 * 1024
-COPY_CAP = 50 * 1000**3  # per file copied out of CRAWL_DIR
+COPY_CAP = 10 * 1000**3  # default per-file cap for copies out of CRAWL_DIR (SEAL_COPY_CAP_BYTES)
+SPARSE_SLACK = 1 << 20  # allocated may trail apparent size by this much before a file counts as sparse
+FREE_MARGIN = 10**9  # free space left on /runs after a copy
 
 
 class R2(Protocol):
@@ -50,6 +53,7 @@ class SealConfig:
     wayback_force: bool = False
     seal_deadline_s: int = 10800
     crawl_dir: Path | None = None
+    copy_cap: int = COPY_CAP
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> SealConfig:
@@ -67,6 +71,7 @@ class SealConfig:
             wayback_force=env.get("WAYBACK_FORCE") == "1",
             seal_deadline_s=int(deadline) if deadline.isdigit() else 10800,
             crawl_dir=Path(env["CRAWL_DIR"]) if env.get("CRAWL_DIR") else None,
+            copy_cap=int(cap) if (cap := g("SEAL_COPY_CAP_BYTES") or "").isdigit() else COPY_CAP,
         )
 
     @property
@@ -264,7 +269,8 @@ def _open_crawl(base: Path, rel: str) -> int | None:
         if cur.is_symlink():
             raise UnsafePath(f"refusing symlink in crawl dir: {rel}")
     try:
-        fd = os.open(cur, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: opening a FIFO planted by the crawl must not wait for a writer.
+        fd = os.open(cur, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -275,23 +281,35 @@ def _open_crawl(base: Path, rel: str) -> int | None:
     return fd
 
 
-def _copy_from_crawl(crawl: Path, run_dir: Path, rel: str) -> None:
-    """Stream crawl/rel to run_dir/rel (tmp file, fsync, rename), capped at COPY_CAP bytes."""
+def _copy_from_crawl(crawl: Path, run_dir: Path, rel: str, cap: int) -> None:
+    """Stream crawl/rel to run_dir/rel (tmp file, fsync, rename), capped at cap bytes."""
     fd = _open_crawl(crawl, rel)
     if fd is None:
         return
     dst = run_dir / rel
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    _check(run_dir, dst.parent)
     tmp = dst.with_name(f".{dst.name}.copy")
-    _unlink_link(tmp)
+    try:
+        info = os.fstat(fd)
+        if info.st_size > cap:
+            raise UnsafePath(f"{rel} in crawl dir is over {cap} bytes")
+        # A sparse file costs the crawl nothing but would fill /runs with zeros.
+        if info.st_blocks * 512 + SPARSE_SLACK < info.st_size:
+            raise UnsafePath(f"refusing sparse file in crawl dir: {rel}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        _check(run_dir, dst.parent)
+        if shutil.disk_usage(dst.parent).free < info.st_size + FREE_MARGIN:
+            raise OSError(f"not enough free space in the runs volume to copy {rel}")
+        _unlink_link(tmp)
+    except BaseException:
+        os.close(fd)
+        raise
     n = 0
     try:
         with os.fdopen(fd, "rb") as src, tmp.open("wb") as out:
             while chunk := src.read(1 << 20):
                 n += len(chunk)
-                if n > COPY_CAP:
-                    raise UnsafePath(f"{rel} in crawl dir is over {COPY_CAP} bytes")
+                if n > cap:
+                    raise UnsafePath(f"{rel} in crawl dir is over {cap} bytes")
                 out.write(chunk)
             out.flush()
             os.fsync(out.fileno())
@@ -337,7 +355,7 @@ def _seal(run_dir: Path, cfg: SealConfig, st: dict, r2: R2 | None, ots: OtsRunne
         # The crawl container never sees /runs; take only the WACZ and page list, then work on the copies.
         src = cfg.crawl_dir / stamp
         for p in (wacz, pj):
-            _copy_from_crawl(src, run_dir, str(p.relative_to(run_dir)))
+            _copy_from_crawl(src, run_dir, str(p.relative_to(run_dir)), cfg.copy_cap)
         fd = _open_crawl(src, "crawl.exit")
         if fd is not None:
             with os.fdopen(fd, "rb") as fh:

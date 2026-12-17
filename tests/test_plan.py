@@ -147,3 +147,38 @@ def test_plan_empty_writes_empty_to_work_too(tmp_path, monkeypatch):
     main(["plan", "--runs-dir", str(tmp_path / "runs")])
     assert (tmp_path / "runs" / "20260101T000000Z" / "EMPTY").exists()
     assert (tmp_path / "work" / "20260101T000000Z" / "EMPTY").exists()
+
+
+def test_config_has_size_and_time_limits():
+    c = build_crawl_config(T)
+    assert c["sizeLimit"] == 10 * 1000**3 and c["timeLimit"] == 5400
+
+
+def test_check_url_rejects_whitespace_control_and_empty_host():
+    from sitewatch.plan import check_url
+
+    with pytest.raises(ValueError):
+        targets_from_env("https://exa mple.com/")
+    for bad in ("https://exa mple.com/", "https://example.com/\n", "https://example.com/\x00", "https://example.com/\x7f",
+                "https://example.com/\t", "https://:443/", "https://user@/", "http:///x", "https://[::1"):
+        with pytest.raises(ValueError):
+            check_url(bad)
+
+
+def test_target_count_cap():
+    from sitewatch.plan import check_targets
+
+    many = [Target(f"https://example.com/{i}", "page", None, "") for i in range(501)]
+    with pytest.raises(ValueError):
+        check_targets(many)
+    assert len(check_targets(many[:500])) == 500
+
+
+@respx.mock
+def test_targets_response_size_cap(tmp_path, monkeypatch):
+    _plan_env(tmp_path, monkeypatch)
+    big = b'{"targets": [], "pad": "' + b"x" * (2 * 1024 * 1024) + b'"}'
+    respx.get(TURL).mock(return_value=httpx.Response(200, content=big))
+    with pytest.raises(SystemExit) as e:
+        main(["plan", "--runs-dir", str(tmp_path / "runs")])
+    assert "too large" in str(e.value)
