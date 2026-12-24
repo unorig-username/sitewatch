@@ -15,9 +15,9 @@ opentimestamps-client==0.8.0 \
     --hash=sha256:df8a25be1163bb46b410f6e43e0129ca18427d0d16d2890164a1fda7e5199d1c \
     --hash=sha256:dff3e7a0a6c22ce9ef841a51edc9251580c0c829aee4581c43107f4e428a8154
     # via ots.in
-platformdirs==4.15.1 \
-    --hash=sha256:0240841bd188c9faa801d410c660650f3996f9e88c630ac94a3e7d9649f0b630 \
-    --hash=sha256:37a065fca59e22cfaa8774a1782e1583323c7675f6c2561f69a015d6669f6251
+platformdirs==4.16.0 \
+    --hash=sha256:95b650a05a7ff99a7b1dc618e19ae3fd4711431d0bd42fef3ece7d4014b6a2ef \
+    --hash=sha256:b1e850499b77dd0c1d949a34c72f54efa964c59e66eb94bcc9ea05ceeb33dc18
     # via opentimestamps-client
 pycryptodomex==3.24.2 \
     --hash=sha256:025ad2b590b4363d3702b9046e4a13bcb258785b76f80ceaf445f74feceb6c1a \
